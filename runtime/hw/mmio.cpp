@@ -22,6 +22,9 @@ std::map<uint32_t, MmioStats> g_stats;        // keyed by exact physical address
 std::mutex g_mutex;
 bool g_dsp_mail_valid = false;               // DSP->CPU mailbox has unread mail
 uint32_t g_dsp_mail = 0x8071FEED;            // what the DSP's boot code sends
+std::deque<uint32_t> g_dsp_outbox;           // further DSP->CPU mail, each with an interrupt
+uint16_t g_cpu_mail_hi = 0;                  // CPU->DSP mail, high half written first
+bool g_dsp_expect_init_vector = false;
 const auto g_start = std::chrono::steady_clock::now();
 
 // IPC with IOS (Hollywood registers 0x0D000000..0x0D00000B, PPC side).
@@ -120,6 +123,32 @@ uint32_t pi_cause() {
     return c;
 }
 
+// DSP: no DSP code runs. The SDK's task manager boots a task by mailing the DSP
+// (0x80F3A001 iram address, ..., 0x80F3D001 init vector); a booted task answers
+// DSP_INIT (0xDCD10000) with an interrupt, and the SDK then calls the task's init
+// callback. That is all that is answered for now: audio frames are not processed.
+void dsp_next_mail() {
+    if (g_dsp_mail_valid || g_dsp_outbox.empty()) return;
+    g_dsp_mail = g_dsp_outbox.front();
+    g_dsp_outbox.pop_front();
+    g_dsp_mail_valid = true;
+    write16_raw(kDspCsr, uint16_t(read16_raw(kDspCsr) | kCsrDspInt));
+}
+void dsp_send(uint32_t mail) {
+    g_dsp_outbox.push_back(mail);
+    dsp_next_mail();
+}
+void dsp_receive(uint32_t mail) {
+    static int logged = 0;
+    if (logged++ < 64) std::fprintf(stderr, "[dsp] mail from CPU %08X\n", mail);
+    if (g_dsp_expect_init_vector) {  // task booted
+        g_dsp_expect_init_vector = false;
+        dsp_send(0xDCD10000);
+        return;
+    }
+    if (mail == 0x80F3D001) g_dsp_expect_init_vector = true;
+}
+
 // Special read behaviour. Returns true if it produced the value.
 bool special_read(uint32_t a, int size, uint32_t& out) {
     uint32_t word;
@@ -138,7 +167,7 @@ halves:
     case 0x0C003024: out = 0x00000003; break;  // PI reset code: running
     case 0x0C00302C: out = 0x246500B1; break;  // PI: Hollywood revision
     case 0x0C005004: out = (g_dsp_mail >> 16) & (g_dsp_mail_valid ? 0xFFFF : 0x7FFF); break;  // bit 15: mail valid
-    case 0x0C005006: out = g_dsp_mail & 0xFFFF; g_dsp_mail_valid = false; break;  // reading low half acks
+    case 0x0C005006: out = g_dsp_mail & 0xFFFF; g_dsp_mail_valid = false; dsp_next_mail(); break;  // reading low half acks
     case 0x0C005000: out = 0x0000; break;      // CPU->DSP mail high: DSP has read it
     case 0x0C00502A: out = 0x0000; break;      // ARAM DMA count: done
     case 0x0C00202C: case 0x0C00202E: {         // VI current position (line / pixel)
@@ -191,8 +220,20 @@ void special_write(uint32_t a, int size, uint32_t v) {
         uint16_t kept_irq = old & irq & ~(nv & irq);
         nv = uint16_t((nv & ~irq) | kept_irq);
         nv &= ~(kCsrRes | kCsrDma | kCsrInit | 0x0400);
-        if ((old & kCsrHalt) && !(nv & kCsrHalt)) g_dsp_mail_valid = true;  // DSP starts: sends init mail
+        if ((old & kCsrHalt) && !(nv & kCsrHalt)) {  // DSP starts: its boot ROM sends this mail
+            g_dsp_mail = 0x8071FEED;
+            g_dsp_mail_valid = true;
+            g_dsp_outbox.clear();
+        }
         write16_raw(kDspCsr, nv);
+        return;
+    }
+    if ((a & ~1u) == 0x0C005000 && size == 2) {  // CPU->DSP mail, high half
+        g_cpu_mail_hi = uint16_t(v);
+        return;
+    }
+    if ((a & ~1u) == 0x0C005002 && size == 2) {  // low half completes the mail
+        dsp_receive(uint32_t(g_cpu_mail_hi) << 16 | (v & 0xFFFF));
         return;
     }
     if ((a & ~1u) == 0x0C00502A) {  // ARAM DMA count low half: start (and instantly finish) the transfer

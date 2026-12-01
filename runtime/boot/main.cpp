@@ -156,7 +156,11 @@ void unimplemented(Context& ctx, uint32_t addr, uint32_t raw) {
     stop(ctx, why);
 }
 
+// L1 data cache locked as 16 KB of scratch memory at 0xE0000000 (LCEnable).
+std::vector<uint8_t> g_locked_cache(0x4000);
+
 uint8_t* translate_slow(Context& ctx, uint32_t ea) {
+    if ((ea >> 14) == (0xE0000000u >> 14)) return g_locked_cache.data() + (ea & 0x3FFF);
     // Hardware registers (0xCC000000 / 0xCD000000) and anything unmapped: log the first
     // access to each 4 KB page and back it with scratch memory that reads as zero.
     if (g_logged_pages.insert(ea & ~0xFFFu).second)
@@ -182,9 +186,21 @@ void trace_enter(Context&, uint32_t addr) {
 
 constexpr uint32_t kSprDec = 22;
 uint32_t read_spr(Context&, uint32_t spr) { return spr == kSprDec ? read_decrementer() : g_sprs[spr]; }
-void write_spr(Context&, uint32_t spr, uint32_t value) {
-    if (spr == kSprDec) write_decrementer(value);
-    else g_sprs[spr] = value;
+constexpr uint32_t kSprDmaU = 922, kSprDmaL = 923;
+void write_spr(Context& ctx, uint32_t spr, uint32_t value) {
+    if (spr == kSprDec) return write_decrementer(value);
+    if (spr == kSprDmaL && (value & 2)) {
+        // Locked-cache DMA (LCLoadBlocks / LCStoreBlocks): runs instantly.
+        uint32_t u = g_sprs[kSprDmaU], mem = u & ~0x1Fu, lc = value & ~0x1Fu;
+        uint32_t blocks = ((u & 0x1F) << 2) | ((value >> 2) & 3);
+        if (!blocks) blocks = 128;
+        for (uint32_t i = 0; i < blocks * 32; ++i) {
+            if (value & 0x10) ppc::write8(ctx, lc + i, ppc::read8(ctx, mem + i));  // load into the cache
+            else ppc::write8(ctx, mem + i, ppc::read8(ctx, lc + i));
+        }
+        value &= ~2u;  // transfer done
+    }
+    g_sprs[spr] = value;
 }
 
 }  // namespace ppc
