@@ -9,6 +9,9 @@ if(NSMBW_GENERATED_DIR)
   add_executable(nsmbw boot/main.cpp cpu/dol_loader.cpp cpu/exceptions.cpp hw/mmio.cpp hw/ios.cpp fs/disc_files.cpp
                        gx/fifo.cpp gx/gpu.cpp fs/rel.cpp video/window.cpp input/input.cpp hle/hle.cpp ${NSMBW_GENERATED_SOURCES})
   target_include_directories(nsmbw PRIVATE cpu hw fs gx video input "${NSMBW_GENERATED_DIR}")
+  if(WIN32)
+    target_link_libraries(nsmbw PRIVATE winmm)  # timeBeginPeriod
+  endif()
   if(NSMBW_TRACE)
     target_compile_definitions(nsmbw PRIVATE PPC_ENABLE_TRACE)
   endif()

@@ -33,6 +33,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <timeapi.h>
 #endif
 
 #include "disc_files.h"
@@ -300,6 +301,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "booting %s at %08X (%u recompiled functions)\n", game.string().c_str(), entry,
                  ppc::kFunctionCount);
 #ifdef _WIN32
+    timeBeginPeriod(1);  // 1 ms sleeps, so the idle loop wakes on time for each frame
     // A host crash inside recompiled code: print the trace and registers instead of vanishing.
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* info) -> LONG {
         char why[96];

@@ -21,6 +21,10 @@ void set_memory(uint8_t* mem1, uint8_t* mem2);
 // as they are written (tests). gpu_sync() waits until the GPU has caught up.
 void start_gpu_thread();
 void gpu_sync();
+// Sleeps up to `max_us` microseconds, or less if the next timed event (VI) is
+// sooner or another thread raises an interrupt (the GPU's draw-done). For the
+// game's idle loop.
+void wait_for_event(uint64_t max_us);
 // One-line summaries for the watchdog report.
 std::string summary();
 
