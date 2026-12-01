@@ -53,6 +53,34 @@ std::atomic<uint32_t> g_recent_pos{0};
 std::unordered_map<uint32_t, uint64_t> g_calls;  // written by the game thread only
 std::atomic<uint64_t> g_total_calls{0};
 
+ppc::Context* g_ctx = nullptr;
+
+// The SDK's thread list (OSThread: state +0x2C8, suspend +0x2CC, priority +0x2D0,
+// waiting queue +0x2DC, next active +0x2FC; list head at 0x800000DC), with each
+// thread's saved call chain, so it is clear what everything is waiting for.
+void dump_threads() {
+    if (!g_ctx) return;
+    ppc::Context& c = *g_ctx;
+    static const char* states[] = {"?", "ready", "running", "?", "waiting", "?", "?", "?", "dead"};
+    std::fprintf(stderr, "OS threads (current %08X):\n", ppc::read32(c, 0x800000E4));
+    uint32_t t = ppc::read32(c, 0x800000DC);
+    for (int n = 0; t && n < 64; ++n, t = ppc::read32(c, t + 0x2FC)) {
+        if ((t >> 28) != 8) break;
+        uint16_t state = ppc::read16(c, t + 0x2C8);
+        std::fprintf(stderr, "  thread %08X %-7s prio %2u suspend %d queue %08X  frames:", t, state < 9 ? states[state] : "?",
+                     ppc::read32(c, t + 0x2D0), int32_t(ppc::read32(c, t + 0x2CC)), ppc::read32(c, t + 0x2DC));
+        uint32_t sp = ppc::read32(c, t + 4);
+        for (int f = 0; f < 10 && (sp >> 28) == 8; ++f) {
+            uint32_t lr = ppc::read32(c, sp + 4);
+            if (lr) std::fprintf(stderr, " %08X", lr);
+            uint32_t next = ppc::read32(c, sp);
+            if (next <= sp) break;
+            sp = next;
+        }
+        std::fprintf(stderr, "\n");
+    }
+}
+
 void report(const char* why) {
     std::fprintf(stderr, "\n=== %s\n", why);
     uint32_t pos = g_recent_pos.load();
@@ -78,6 +106,8 @@ void report(const char* why) {
         std::fprintf(stderr, "  %08X  reads %-10llu writes %-8llu last %08X\n", regs[i].first,
                      (unsigned long long)regs[i].second.reads, (unsigned long long)regs[i].second.writes,
                      regs[i].second.last_value);
+    std::fprintf(stderr, "%s\n%s\n", ppc::interrupt_summary().c_str(), hw::summary().c_str());
+    dump_threads();
 }
 
 [[noreturn]] void stop(ppc::Context& ctx, const char* why) {
@@ -240,6 +270,8 @@ int main(int argc, char** argv) {
     }
     setup_low_memory(ctx, game);
     ios::init(ctx.mem1, ctx.mem2, game, nand);
+    hw::set_memory(ctx.mem1, ctx.mem2);
+    g_ctx = &ctx;
     ppc::runtime_init(ctx);
     ctx.gpr[1] = 0x816FFFF0;  // provisional stack until the game sets its own
     std::fprintf(stderr, "booting %s at %08X (%u recompiled functions)\n", game.string().c_str(), entry,

@@ -156,6 +156,24 @@ int main(int argc, char** argv) {
     ppc::write16(ctx, 0xCC00500A, 0x0180);     // acknowledge (write 1 to clear)
     CHECK(hw::pending_interrupts() == 0);
     ppc::write32(ctx, 0xCC003004, 0);
+
+    // GPU: a draw (sized from the vertex format) then PE_DONE raises the finish interrupt.
+    hw::set_memory(ctx.mem1, ctx.mem2);
+    ppc::write32(ctx, 0xCC003004, 0x400);
+    ppc::write16(ctx, 0xCC00100A, 0x0002);  // finish interrupt enabled
+    auto gp8 = [&](uint8_t v) { ppc::write8(ctx, 0xCC008000, v); };
+    auto gp32 = [&](uint32_t v) { ppc::write32(ctx, 0xCC008000, v); };
+    gp8(0x08), gp8(0x50), gp32(0x00000200);  // VCD: position direct
+    gp8(0x08), gp8(0x70), gp32(0x00000009);  // VAT0: position xyz, f32
+    gp8(0x90), ppc::write16(ctx, 0xCC008000, 3);  // triangles, VAT0, 3 vertices of 12 bytes
+    for (int i = 0; i < 9; ++i) gp32(0x61454545);  // vertex data that looks like BP loads
+    CHECK(hw::pending_interrupts() == 0);           // ...and is not taken for them
+    gp8(0x61), gp32(0x45000002);                     // PE_DONE
+    CHECK(hw::pending_interrupts() == 0x400);
+    ppc::write16(ctx, 0xCC00100A, 0x000A);          // acknowledge, keep enabled
+    CHECK(hw::pending_interrupts() == 0);
+    CHECK(hw::summary().find("1 draws (3 vertices)") != std::string::npos);
+    ppc::write32(ctx, 0xCC003004, 0);
     std::printf("interrupts ok\n");
 
     // --- IOS: open /dev/di and read a file back through the IPC registers.

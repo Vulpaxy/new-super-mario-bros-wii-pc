@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -197,14 +198,17 @@ uint64_t timebase() {
 }
 
 int g_deliveries_logged = 0;
+std::unordered_map<uint32_t, uint64_t> g_delivered;  // (exception << 16 | PI causes) -> count
 
 void deliver(Context& c, uint32_t exception) {
     uint32_t handler = read32(c, kExceptionTable + 4 * exception), context = read32(c, kCurrentContext);
     if (!handler || !context) return;
+    uint32_t causes = exception == 4 ? hw::pending_interrupts() : 0;
+    ++g_delivered[exception << 16 | causes];
     if (g_deliveries_logged < 12) {
         ++g_deliveries_logged;
         std::fprintf(stderr, "[irq] exception %u -> handler %08X (context %08X, causes %04X)\n", exception, handler,
-                     context, hw::pending_interrupts());
+                     context, causes);
     }
     Context saved = c;
     store_context(c, context, kInterruptedPc);
@@ -224,6 +228,18 @@ void deliver(Context& c, uint32_t exception) {
 }
 
 }  // namespace
+
+std::string interrupt_summary() {
+    std::string out = "interrupts delivered:";
+    if (g_delivered.empty()) out += " none";
+    for (auto& [k, n] : g_delivered) {
+        char b[64];
+        if (k >> 16 == 4) std::snprintf(b, sizeof b, " external(causes %04X) x%llu;", k & 0xFFFF, (unsigned long long)n);
+        else std::snprintf(b, sizeof b, " exception %u x%llu;", k >> 16, (unsigned long long)n);
+        out += b;
+    }
+    return out;
+}
 
 void runtime_init(Context& ctx) {
     g_ctx = &ctx;

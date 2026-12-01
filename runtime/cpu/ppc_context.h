@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace ppc {
 
@@ -44,6 +45,7 @@ void poll(Context& ctx);
 // Runtime start-up (fibers, interrupt state). Call once before running guest code.
 void runtime_init(Context& ctx);
 uint32_t read_decrementer();
+std::string interrupt_summary();  // counts per exception / interrupt cause, for reports
 void write_decrementer(uint32_t value);
 // Replacements for the SDK's context switch (see exceptions.cpp).
 bool hle_os_save_context(Context& ctx);

@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 
+#include "fifo.h"
 #include "ios.h"
 
 namespace hw {
@@ -46,6 +47,12 @@ struct Ipc {
     bool y1 = false, y2 = false, iy1 = false, iy2 = false;
     std::deque<uint32_t> replies;  // requests answered but not yet handed back
 } g_ipc;
+// GPU: command stream parser and the pixel engine's interrupt register.
+gx::Fifo g_fifo;
+uint8_t* g_mem1 = nullptr;
+uint8_t* g_mem2 = nullptr;
+constexpr uint32_t kPeIrq = 0x0C00100A, kPeToken = 0x0C00100E;
+constexpr uint16_t kPeTokenEnable = 0x01, kPeFinishEnable = 0x02, kPeToken_ = 0x04, kPeFinish = 0x08;
 uint32_t g_hollywood_irq = 0;  // latched Hollywood interrupt flags other than IPC
 uint64_t g_next_vi_us = 0;
 constexpr uint64_t kFrameUs = 16683;  // NTSC 59.94 Hz
@@ -131,6 +138,9 @@ uint32_t pi_cause() {
         uint32_t w = get_word(r);
         if ((w & 0x80000000u) && (w & 0x10000000u)) c |= 0x100;
     }
+    uint16_t pe = read16_raw(kPeIrq);  // pixel engine: token / finish, each with its enable bit
+    if ((pe & kPeToken_) && (pe & kPeTokenEnable)) c |= 0x200;
+    if ((pe & kPeFinish) && (pe & kPeFinishEnable)) c |= 0x400;
     uint16_t csr = read16_raw(kDspCsr);  // DSP, ARAM and AI DMA interrupts; each mask bit sits one above
     if (csr & (csr >> 1) & (kCsrAidInt | kCsrArInt | kCsrDspInt)) c |= 0x40;
     return c;
@@ -186,6 +196,7 @@ bool special_read(uint32_t a, int size, uint32_t& out) {
 halves:
     switch (a & ~1u) {
     case 0x0C003024: out = 0x00000003; break;  // PI reset code: running
+    case 0x0C000000: out = 0x000C; break;      // CP status: idle for reading and for commands
     case 0x0C00302C: out = 0x246500B1; break;  // PI: Hollywood revision
     case 0x0C005004: out = (g_dsp_mail >> 16) & (g_dsp_mail_valid ? 0xFFFF : 0x7FFF); break;  // bit 15: mail valid
     case 0x0C005006: out = g_dsp_mail & 0xFFFF; g_dsp_mail_valid = false; dsp_next_mail(); break;  // reading low half acks
@@ -213,7 +224,26 @@ halves:
     return true;
 }
 
+void on_bp(uint32_t cmd) {
+    uint32_t reg = cmd >> 24, value = cmd & 0xFFFFFF;
+    uint16_t pe = read16_raw(kPeIrq);
+    if (reg == 0x45) pe |= kPeFinish;                        // PE_DONE: drawing finished
+    if (reg == 0x47 || reg == 0x48) write16_raw(kPeToken, uint16_t(value));  // PE_TOKEN(_INT)
+    if (reg == 0x48) pe |= kPeToken_;
+    write16_raw(kPeIrq, pe);
+}
+
 void special_write(uint32_t a, int size, uint32_t v) {
+    if ((a & ~0xFFFu) == 0x0C008000) {  // gather pipe: any write is the next bytes of the stream
+        g_fifo.write(v, size);
+        return;
+    }
+    if ((a & ~1u) == kPeIrq && size == 2) {  // enable bits stored; status bits are write-1-to-clear
+        uint16_t old = read16_raw(kPeIrq);
+        uint16_t status = old & (kPeToken_ | kPeFinish) & ~(v & (kPeToken_ | kPeFinish));
+        write16_raw(kPeIrq, uint16_t((v & (kPeTokenEnable | kPeFinishEnable)) | status));
+        return;
+    }
     switch (a) {  // Hollywood registers the SDK only writes as whole words
     case 0x0D000000: if (size == 4) { g_ipc.ppcmsg = v; return; } break;
     case 0x0D000004: if (size == 4) { ipc_ctrl_write(v); return; } break;
@@ -285,8 +315,26 @@ void write(uint32_t ea, uint32_t value, int size) {
     auto& st = g_stats[a];
     ++st.writes;
     st.last_value = value;
-    if (size == 4) set_word(a, value), special_write(a, 4, value);
+    if ((a & ~0xFFFu) == 0x0C008000) special_write(a, size, value);  // stream: no storage
+    else if (size == 4) set_word(a, value), special_write(a, 4, value);
     else special_write(a, size, value);
+}
+
+void set_memory(uint8_t* mem1, uint8_t* mem2) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_mem1 = mem1, g_mem2 = mem2;
+    g_fifo.memory = [](uint32_t addr, uint32_t len) -> const uint8_t* {
+        uint32_t p = addr & 0x3FFFFFFF;
+        if (g_mem1 && p + uint64_t(len) <= (24u << 20)) return g_mem1 + p;
+        if (g_mem2 && p >= 0x10000000 && p - 0x10000000 + uint64_t(len) <= (64u << 20)) return g_mem2 + (p - 0x10000000);
+        return nullptr;
+    };
+    g_fifo.on_bp = on_bp;
+}
+
+std::string summary() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_fifo.summary();
 }
 
 uint32_t pending_interrupts() {
