@@ -314,6 +314,15 @@ bool wpad_is_speaker_enabled(Context& c) {
     return true;
 }
 
+// The game's "is this sound still playing?" (sound manager, id). No sound is mixed
+// yet, so the sound library would report every started sound as playing for
+// ever, and scenes that wait for a jingle to end (after Select Players, for one)
+// never move on. Until voices are processed: nothing is playing.
+bool sound_is_playing(Context& c) {
+    c.gpr[3] = 0;
+    return true;
+}
+
 // Cache maintenance has no meaning on PC.
 bool no_op(Context&) { return true; }
 
@@ -335,6 +344,7 @@ const std::unordered_map<std::string, Handler>& handlers_by_name() {
         {"WPADGetInfo", wpad_get_info},
         {"WPADControlSpeaker", wpad_control_speaker},
         {"WPADIsSpeakerEnabled", wpad_is_speaker_enabled},
+        {"SoundIsPlaying", sound_is_playing},
         {"OSSaveContext", hle_os_save_context},
         {"OSLoadContext", hle_os_load_context},
     };
