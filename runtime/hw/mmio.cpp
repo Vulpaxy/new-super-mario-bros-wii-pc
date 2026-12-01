@@ -268,37 +268,9 @@ uint8_t* mem_ptr(uint32_t addr, uint32_t len) {
     return nullptr;
 }
 
-// Copying the rendered image out to a frame buffer (BP 0x52). There is no renderer
-// yet, so the destination is filled with the colour the copy clears to, which is the
-// game's background colour. The destination's shape is remembered for presentation.
-void efb_copy(uint32_t trigger) {
-    uint32_t wh = g_bp[0x4A], width = (wh & 0x3FF) + 1, height = ((wh >> 10) & 0x3FF) + 1;
-    uint32_t dest = (g_bp[0x4B] & 0xFFFFFF) << 5, stride = (g_bp[0x4D] & 0x3FF) << 5;
-    bool to_xfb = trigger & 0x4000, half = trigger & 0x1000;
-    if (half) height /= 2;
-    if (!to_xfb || !dest || !width || !height) return;
-    if (!stride) stride = width * 2;
-    // Clear colour: BP 0x4F = alpha, red; BP 0x50 = green, blue.
-    int r = int(g_bp[0x4F] & 0xFF), g = int((g_bp[0x50] >> 8) & 0xFF), b = int(g_bp[0x50] & 0xFF);
-    auto clamp8 = [](int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); };
-    uint8_t y = clamp8((66 * r + 129 * g + 25 * b + 128 >> 8) + 16);
-    uint8_t cb = clamp8((-38 * r - 74 * g + 112 * b + 128 >> 8) + 128);
-    uint8_t cr = clamp8((112 * r - 94 * g - 18 * b + 128 >> 8) + 128);
-    if (uint8_t* p = mem_ptr(dest, stride * height)) {
-        for (uint32_t row = 0; row < height; ++row)
-            for (uint32_t x = 0; x + 3 < width * 2; x += 4) {
-                uint8_t* q = p + row * stride + x;
-                q[0] = y, q[1] = cb, q[2] = y, q[3] = cr;
-            }
-    }
-    g_xfb = {dest, stride, width, height};
-    ++g_frames;
-}
-
 void on_bp(uint32_t cmd) {
     uint32_t reg = cmd >> 24, value = cmd & 0xFFFFFF;
     g_bp[reg] = value;
-    if (reg == 0x52) efb_copy(value);
     uint16_t pe = read16_raw(kPeIrq);
     if (reg == 0x45) pe |= kPeFinish;                        // PE_DONE: drawing finished
     if (reg == 0x47 || reg == 0x48) write16_raw(kPeToken, uint16_t(value));  // PE_TOKEN(_INT)
@@ -403,6 +375,12 @@ void set_memory(uint8_t* mem1, uint8_t* mem2) {
         return nullptr;
     };
     g_fifo.on_bp = on_bp;
+    g_fifo.gpu.memory = mem_ptr;
+    // The renderer copied a finished picture out: remember where, for presentation.
+    g_fifo.gpu.on_xfb_copy = [](uint32_t addr, uint32_t stride, uint32_t width, uint32_t height) {
+        g_xfb = {addr, stride, width, height};
+        ++g_frames;
+    };
 }
 
 std::string summary() {

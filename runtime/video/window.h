@@ -20,5 +20,7 @@ bool pump();
 bool closed_by_user();
 // The last converted frame, as 0x00RRGGBB pixels (for tests and screenshots).
 const uint32_t* last_frame(int& width, int& height);
+// Writes the last converted frame as a 24-bit BMP.
+bool save_bmp(const char* path);
 
 }  // namespace video

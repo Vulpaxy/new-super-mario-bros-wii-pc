@@ -182,22 +182,86 @@ int main(int argc, char** argv) {
     CHECK(hw::summary().find("1 draws (3 vertices)") != std::string::npos);
     CHECK(ppc::read32(ctx, 0xCC003014) == 0x00400000 + 6 + 6 + 3 + 36 + 5 + 0);  // write pointer advanced
     CHECK(ppc::read8(ctx, 0x80400000) == 0x08);                              // bytes landed in memory
-    // Copying out to a frame buffer fills it with the clear colour, and the retrace
-    // converts it for the window: a red clear must come back as red pixels.
+    // Rendering: clear the picture to red, draw a green triangle over its top-left
+    // half, copy it out to a frame buffer, and read it back through the window path.
     const uint32_t xfb = 0x10200000;  // the copy and VI registers hold physical addresses
-    gp8(0x61), gp32(0x4A000000 | (29 << 10) | 39);   // 40x30
-    gp8(0x61), gp32(0x4B000000 | (xfb >> 5));
-    gp8(0x61), gp32(0x4D000000 | (96 >> 5));         // stride 96 bytes (32-byte units)
-    gp8(0x61), gp32(0x4F00FFFF);                     // clear alpha FF, red FF
-    gp8(0x61), gp32(0x50000000);                     // clear green 0, blue 0
-    gp8(0x61), gp32(0x52004000);                     // copy to XFB
+    auto bp = [&](uint32_t v) { gp8(0x61), gp32(v); };
+    auto cp = [&](uint8_t reg, uint32_t v) { gp8(0x08), gp8(reg), gp32(v); };
+    auto xf = [&](uint32_t addr, std::initializer_list<uint32_t> values) {
+        gp8(0x10), gp32(uint32_t(values.size() - 1) << 16 | addr);
+        for (uint32_t v : values) gp32(v);
+    };
+    auto f = [](float v) { uint32_t u; std::memcpy(&u, &v, 4); return u; };
+    bp(0x4A000000 | (29 << 10) | 39);   // 40x30 from (0, 0)
+    bp(0x4B000000 | (xfb >> 5));
+    bp(0x4D000000 | (96 >> 5));         // stride 96 bytes (32-byte units)
+    bp(0x4F00FFFF);                     // clear alpha FF, red FF
+    bp(0x50000000);                     // clear green 0, blue 0
+    bp(0x41000018);                     // colour and alpha writes on, no blending
+    bp(0x52004800);                     // copy to XFB and clear
+    bp(0x20000000 | (342 << 12) | 342);  // scissor top-left
+    bp(0x21000000 | ((342 + 39) << 12) | (342 + 29));
+    bp(0x59000000 | (171 << 10) | 171);  // scissor offset 342, 342
+    bp(0x00000010);                      // one colour channel, one TEV stage, no culling
+    bp(0xC008FFFA);                      // TEV colour = rasterised colour, clamped
+    bp(0xC1000000 | (1 << 19) | (7 << 13) | (7 << 10) | (7 << 7) | (5 << 4));  // alpha = rasterised alpha
+    bp(0x28000000);                      // stage 0: no texture, colour channel 0
+    bp(0xF6000004), bp(0xF700000E);      // swap table 0: r g b a
+    bp(0xF33F0000);                      // alpha test always passes
+    bp(0x40000000);                      // no depth test
+    xf(0x0000, {f(1), 0, 0, 0, 0, f(1), 0, 0, 0, 0, f(1), 0});  // position matrix 0: identity
+    xf(0x1018, {0});
+    xf(0x1009, {1});
+    xf(0x100E, {1}), xf(0x1010, {1});    // colour and alpha from the vertex
+    xf(0x103F, {0});
+    xf(0x101A, {f(20), f(-15), f(16777215), f(342 + 20), f(342 + 15), f(16777215)});  // viewport 40x30
+    xf(0x1020, {f(1), 0, f(1), 0, f(1), 0, 1});  // orthographic identity
+    cp(0x50, 0x2200), cp(0x60, 0);       // position and colour 0, direct
+    cp(0x70, 0x9 | 0x2000 | (5 << 14));  // xyz f32, RGBA8
+    gp8(0x90), ppc::write16(ctx, 0xCC008000, 3);
+    const float tri[3][2] = {{-1, 1}, {1, 1}, {-1, -1}};
+    for (const auto& t : tri) gp32(f(t[0])), gp32(f(t[1])), gp32(f(-0.5f)), gp32(0x00FF00FF);
+    bp(0x52004000);                      // copy to XFB
     ppc::write32(ctx, 0xCC00201C, 0x10000000 | (xfb >> 5));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));  // the next vertical retrace
     hw::tick();
     int fw = 0, fh = 0;
     const uint32_t* frame = video::last_frame(fw, fh);
     CHECK(frame && fw == 40 && fh == 30);
-    CHECK((frame[0] >> 16) > 0xD0 && (frame[0] & 0xFFFF) < 0x2020);  // red
+    const uint32_t inside = frame[2 * 40 + 2], outside = frame[27 * 40 + 36];
+    CHECK(((inside >> 8) & 0xFF) > 0xD0 && (inside >> 16) < 0x30);    // green
+    CHECK((outside >> 16) > 0xD0 && ((outside >> 8) & 0xFF) < 0x30);  // red
+    // A textured quad over the whole picture: a 4x4 RGB565 texture, blue on the left
+    // half and white on the right, through texture-coordinate generation and TEV.
+    for (int i = 0; i < 16; ++i) ppc::write16(ctx, 0x90300000 + 2 * i, (i % 4) < 2 ? 0x001F : 0xFFFF);
+    bp(0x00000011);                      // one texture coordinate, one colour channel, one stage
+    bp(0xC008FFF8);                      // TEV colour = texture colour
+    bp(0x280003C0);                      // stage 0: texture 0 with coordinate 0, no colour channel
+    bp(0x30000003), bp(0x31000003);      // coordinate 0 spans 4x4 texels
+    bp(0x80000000);                      // clamp, nearest
+    bp(0x88000000 | (4 << 20) | (3 << 10) | 3);  // 4x4 RGB565
+    bp(0x94000000 | (0x10300000 >> 5));
+    xf(0x000C, {f(1), 0, 0, 0, 0, f(1), 0, 0});  // texture matrix at row 3: identity
+    xf(0x1018, {3 << 6});
+    xf(0x103F, {1});
+    xf(0x1040, {5 << 7});                // regular, from texture coordinate 0, ST
+    cp(0x50, 0x0200), cp(0x60, 0x1);     // position and texture coordinate 0, direct
+    cp(0x70, 0x9 | (1 << 21) | (4 << 22));
+    gp8(0x80), ppc::write16(ctx, 0xCC008000, 4);
+    const float quad[4][4] = {{-1, 1, 0, 0}, {1, 1, 1, 0}, {1, -1, 1, 1}, {-1, -1, 0, 1}};
+    for (const auto& q : quad) gp32(f(q[0])), gp32(f(q[1])), gp32(f(-0.5f)), gp32(f(q[2])), gp32(f(q[3]));
+    bp(0x52004000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    hw::tick();
+    frame = video::last_frame(fw, fh);
+    const uint32_t left = frame[15 * 40 + 5], right = frame[15 * 40 + 34];
+    CHECK((left & 0xFF) > 0xD0 && (left >> 16) < 0x30);   // blue
+    CHECK((right & 0xFF) > 0xD0 && (right >> 16) > 0xD0);  // white
+    CHECK(hw::summary().find("textures decoded") != std::string::npos);
+    {
+        const std::string bmp = (fs::path(argc > 1 ? argv[1] : ".") / "runtime_test_frame.bmp").string();
+        CHECK(video::save_bmp(bmp.c_str()) && fs::file_size(bmp) == 54 + 120 * 30);
+    }
     CHECK(hw::summary().find("40x30") != std::string::npos);
     // Recording a display list: CPU FIFO elsewhere, unlinked; PE_DONE is not seen.
     ppc::write32(ctx, 0xCC00300C, 0x00500000), ppc::write32(ctx, 0xCC003010, 0x00500FFC), ppc::write32(ctx, 0xCC003014, 0x00500000);
