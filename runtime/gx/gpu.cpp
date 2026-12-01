@@ -244,6 +244,16 @@ private:
     const std::function<void(int)>* job_ = nullptr;
 };
 
+// NSMBW_QUALITY=low: only every other pixel in each direction is drawn, and copies
+// out of the EFB fill in the rest (a quarter of the work, blockier picture).
+bool low_quality() {
+    static const bool v = [] {
+        const char* e = std::getenv("NSMBW_QUALITY");
+        return e && std::strcmp(e, "low") == 0;
+    }();
+    return v;
+}
+
 int render_threads() {
     if (const char* e = std::getenv("NSMBW_RENDER_THREADS")) return std::max(1, std::atoi(e));
     unsigned n = std::thread::hardware_concurrency();
@@ -752,7 +762,9 @@ void Gpu::fill(const void* tri, int row0, int row1, uint64_t* counts) {
     };
     const int64_t step[3] = {-(p2.y - p1.y) * 16, -(p0.y - p2.y) * 16, -(p1.y - p0.y) * 16};
     float val[kAttrs + 2], attr[kAttrs];
+    const bool half = low_quality();
     for (int y = std::max(t.y0, row0); y <= std::min(t.y1, row1); ++y) {
+        if (half && (y & 1)) continue;
         const int64_t py = int64_t(y) * 16 + 8, px = int64_t(t.x0) * 16 + 8;
         int64_t w[3] = {edge(p1, p2, px, py), edge(p2, p0, px, py), edge(p0, p1, px, py)};
         int64_t kmin = 0, kmax = t.x1 - t.x0;
@@ -766,6 +778,7 @@ void Gpu::fill(const void* tri, int row0, int row1, uint64_t* counts) {
                 kmax = std::min(kmax, floor_div(v, -st));
             }
         }
+        if (half && ((t.x0 + kmin) & 1)) ++kmin;
         if (kmin > kmax) continue;
         const double b0 = double(w[0] + step[0] * kmin) * t.inv_area, b1 = double(w[1] + step[1] * kmin) * t.inv_area;
         const float base[2] = {p2.z, p2.iw};
@@ -777,8 +790,9 @@ void Gpu::fill(const void* tri, int row0, int row1, uint64_t* counts) {
         auto span = [&](auto n) {
             constexpr int N = decltype(n)::value;
             alignas(16) float v[N], dx[N];
-            for (int j = 0; j < N; ++j) v[j] = j < nv ? val[j] : 0.0f, dx[j] = j < nv ? t.dx[j] : 0.0f;
-            for (int64_t k = kmin; k <= kmax; ++k) {
+            const int64_t kstep = half ? 2 : 1;
+            for (int j = 0; j < N; ++j) v[j] = j < nv ? val[j] : 0.0f, dx[j] = j < nv ? t.dx[j] * float(kstep) : 0.0f;
+            for (int64_t k = kmin; k <= kmax; k += kstep) {
                 const float rw = v[1] != 0 ? 1.0f / v[1] : 0.0f;
                 for (int j = 0; j < N - 2; ++j) attr[j] = v[2 + j] * rw;
                 ++counts[shade(ds, t.x0 + int(k), y, v[0], attr)];
@@ -1312,6 +1326,18 @@ void Gpu::clear_efb(int x0, int y0, int w, int h) {
 void Gpu::efb_copy(uint32_t trigger) {
     const int x0 = int(bits(bp_[0x49], 0, 10)), y0 = int(bits(bp_[0x49], 10, 10));
     const int w = int(bits(bp_[0x4A], 0, 10)) + 1, h = int(bits(bp_[0x4A], 10, 10)) + 1;
+    if (low_quality()) {  // spread each drawn pixel over its 2x2 block
+        for (int y = y0 & ~1; y < std::min(kEfbHeight, y0 + h); y += 2)
+            for (int x = x0 & ~1; x < std::min(kEfbWidth, x0 + w); x += 2) {
+                const size_t at = size_t(y) * kEfbWidth + size_t(x);
+                const Rgba c = color_[at];
+                if (x + 1 < kEfbWidth) color_[at + 1] = c;
+                if (y + 1 < kEfbHeight) {
+                    color_[at + kEfbWidth] = c;
+                    if (x + 1 < kEfbWidth) color_[at + kEfbWidth + 1] = c;
+                }
+            }
+    }
     if (trigger & 0x4000) {  // to an external frame buffer, as YUV 4:2:2
         const uint32_t dest = (bp_[0x4B] & 0xFFFFFF) << 5;
         uint32_t stride = (bp_[0x4D] & 0x3FF) << 5;

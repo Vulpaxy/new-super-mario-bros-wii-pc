@@ -51,6 +51,7 @@ What the runtime provides so far:
 - **A software renderer** (`runtime/gx/gpu.cpp`). Draw commands are transformed (matrices, projection, lighting, texture-coordinate generation), clipped and rasterised into a 640x528 frame buffer with depth. Pixels go through the game's texture lookups (all GX texture formats, palettes), colour combiner (TEV), alpha test, depth test and blending. Copies out of it write the YUV frame buffer the window shows, or textures in the game's own formats. It runs on its own thread beside the game and fills pixels on all cores. Not done yet: mipmaps, indirect textures, fog.
   - `NSMBW_DUMP_FRAMES=<folder>` saves every 120th frame as a BMP there (the pictures stay on your PC).
   - `NSMBW_CULL=flip` or `off` changes which triangle faces are hidden, in case shapes are missing.
+  - `NSMBW_QUALITY=low` draws only every other pixel in each direction (about four times less drawing work, a blockier picture). Use it if the game runs slowly.
 - **Controls.** Keyboard and gamepads (XInput) stand in for a Wii Remote held sideways. The game's KPAD/WPAD calls are replaced so it sees one remote on channel 0. The mapping is read from `controls.ini` next to the game folder (written with the defaults on first run; `--controls <file>` for another). Defaults:
 
   | Action | Keyboard | Gamepad |
