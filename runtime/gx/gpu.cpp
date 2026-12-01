@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 
 namespace gx {
 namespace {
@@ -146,9 +147,26 @@ struct Stage {
     bool linear;
 };
 
+// Everything a draw's pixels depend on, decoded from the registers when the draw
+// starts. Triangles keep a pointer to it, so many draws can be filled together.
+struct Gpu::DrawState {
+    int bank[kBankRows][4];  // TEV inputs that are fixed for a draw
+    int bank_rows = kRowKonst;
+    int nstages = 1, ntex = 0, nattr = 8;
+    Stage stage[16];
+    int sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;  // scissor, EFB pixels, inclusive
+    float offx = 0, offy = 0;
+    bool ztest = false, zwrite = false, early_z = false;
+    int zfunc = 7, cull = 0;
+    uint32_t blend = 0, alpha_func = 0, dst_alpha = 0;
+    bool efb_alpha = false;
+    bool trivial_alpha = true;
+};
+
 // A triangle ready to fill: three screen vertices, edge ownership, bounds, and how
 // each interpolated value (depth, 1/w, attributes) changes per pixel step in x.
 struct Tri {
+    const Gpu::DrawState* ds;
     Gpu::Sv p[3];
     int64_t bias[3];
     int x0, x1, y0, y1;
@@ -223,20 +241,11 @@ inline int64_t floor_div(int64_t a, int64_t b) {  // b > 0
 }
 
 struct Gpu::State {
-    int bank[kBankRows][4];  // TEV inputs that are fixed for a draw
-    int bank_rows = kRowKonst;
+    std::deque<DrawState> batch;  // states of the draws whose triangles are waiting
+    DrawState* cur = nullptr;      // the draw being assembled
     std::vector<Tri> tris;
     std::unique_ptr<Pool> pool;
     std::vector<Vtx> verts;
-    int nstages = 1, ntex = 0, nattr = 8;
-    Stage stage[16];
-    int sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;  // scissor, EFB pixels, inclusive
-    float offx = 0, offy = 0;
-    bool ztest = false, zwrite = false, early_z = false;
-    int zfunc = 7, cull = 0;
-    uint32_t blend = 0, alpha_func = 0, dst_alpha = 0;
-    bool efb_alpha = false;
-    bool trivial_alpha = true;
 };
 
 Gpu::Gpu() : tmem_(1u << 20), color_(size_t(kEfbWidth) * kEfbHeight, Rgba{0, 0, 0, 0}),
@@ -530,7 +539,6 @@ void Gpu::draw(uint8_t op, const uint8_t* data, uint32_t count) {
         for (uint32_t i = 0; i < count; ++i) point(v[i]);
         break;
     }
-    flush();
 }
 
 void Gpu::triangle(const Vtx& a, const Vtx& b, const Vtx& c) {
@@ -583,13 +591,13 @@ bool Gpu::to_screen(const Vtx& v, Sv& o) const {
     const float iw = 1.0f / v.clip[3];
     const float wd = as_float(xr(0x1A)), ht = as_float(xr(0x1B)), zr = as_float(xr(0x1C));
     const float xo = as_float(xr(0x1D)), yo = as_float(xr(0x1E)), fz = as_float(xr(0x1F));
-    const float x = v.clip[0] * iw * wd + xo - st_->offx;
-    const float y = v.clip[1] * iw * ht + yo - st_->offy;
+    const float x = v.clip[0] * iw * wd + xo - st_->cur->offx;
+    const float y = v.clip[1] * iw * ht + yo - st_->cur->offy;
     o.x = int64_t(std::llround(double(x) * 16.0));
     o.y = int64_t(std::llround(double(y) * 16.0));
     o.z = fz + v.clip[2] * iw * zr;
     o.iw = iw;
-    for (int k = 0; k < st_->nattr; ++k) o.attr[k] = v.attr[k] * iw;
+    for (int k = 0; k < st_->cur->nattr; ++k) o.attr[k] = v.attr[k] * iw;
     return true;
 }
 
@@ -621,7 +629,8 @@ void Gpu::point(const Vtx& a) {
 // attributes and screen-linear depth.
 
 void Gpu::raster(const Sv& a, const Sv& b0, const Sv& c0, bool may_cull) {
-    State& s = *st_;
+    State& st = *st_;
+    const DrawState& s = *st.cur;
     const Sv* v[3] = {&a, &b0, &c0};
     auto edge = [](const Sv& p, const Sv& q, int64_t x, int64_t y) {
         return (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
@@ -644,6 +653,7 @@ void Gpu::raster(const Sv& a, const Sv& b0, const Sv& c0, bool may_cull) {
     int64_t minx = std::min({p0.x, p1.x, p2.x}), maxx = std::max({p0.x, p1.x, p2.x});
     int64_t miny = std::min({p0.y, p1.y, p2.y}), maxy = std::max({p0.y, p1.y, p2.y});
     Tri t;
+    t.ds = &s;
     t.x0 = int(std::max<int64_t>(s.sx0, (minx - 8 + 15) >> 4)), t.x1 = int(std::min<int64_t>(s.sx1, (maxx - 8) >> 4));
     t.y0 = int(std::max<int64_t>(s.sy0, (miny - 8 + 15) >> 4)), t.y1 = int(std::min<int64_t>(s.sy1, (maxy - 8) >> 4));
     ++stats_.triangles;
@@ -664,14 +674,19 @@ void Gpu::raster(const Sv& a, const Sv& b0, const Sv& c0, bool may_cull) {
     plane(0, p0.z, p1.z, p2.z);
     plane(1, p0.iw, p1.iw, p2.iw);
     for (int k = 0; k < s.nattr; ++k) plane(2 + k, p0.attr[k], p1.attr[k], p2.attr[k]);
-    s.tris.push_back(t);
+    st.tris.push_back(t);
 }
 
-// Fills the triangles collected for one draw: on the calling thread when they are
-// small, otherwise spread over the worker threads by rows.
+// Fills the triangles collected so far, from any number of draws, in order: on the
+// calling thread when they are small, otherwise spread over the worker threads by
+// rows. Called before anything that reads or depends on the EFB or on finished
+// drawing (copies, draw-done, tokens) and before textures are dropped.
 void Gpu::flush() {
     State& s = *st_;
-    if (s.tris.empty()) return;
+    if (s.tris.empty()) {
+        s.batch.clear(), s.cur = nullptr;
+        return;
+    }
     uint64_t area = 0;
     for (const Tri& t : s.tris) area += uint64_t(t.x1 - t.x0 + 1) * uint64_t(t.y1 - t.y0 + 1);
     if (!s.pool) s.pool.reset(new Pool(render_threads()));
@@ -691,6 +706,7 @@ void Gpu::flush() {
         stats_.pixels += total.load();
     }
     s.tris.clear();
+    s.batch.clear(), s.cur = nullptr;
 }
 
 // Fills the rows of one triangle that belong to worker `part` of `parts`: for each
@@ -698,7 +714,8 @@ void Gpu::flush() {
 void Gpu::fill(const void* tri, int parts, int part, uint64_t& pixels) {
     const Tri& t = *static_cast<const Tri*>(tri);
     const Sv &p0 = t.p[0], &p1 = t.p[1], &p2 = t.p[2];
-    const int na = st_->nattr, nv = na + 2;
+    const DrawState& ds = *t.ds;
+    const int na = ds.nattr, nv = na + 2;
     auto edge = [](const Sv& p, const Sv& q, int64_t x, int64_t y) {
         return (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
     };
@@ -734,7 +751,7 @@ void Gpu::fill(const void* tri, int parts, int part, uint64_t& pixels) {
             for (int64_t k = kmin; k <= kmax; ++k) {
                 const float rw = v[1] != 0 ? 1.0f / v[1] : 0.0f;
                 for (int j = 0; j < N - 2; ++j) attr[j] = v[2 + j] * rw;
-                if (shade(t.x0 + int(k), y, v[0], attr)) ++pixels;
+                if (shade(ds, t.x0 + int(k), y, v[0], attr)) ++pixels;
                 for (int j = 0; j < N; ++j) v[j] += dx[j];
             }
         };
@@ -747,8 +764,13 @@ void Gpu::fill(const void* tri, int parts, int part, uint64_t& pixels) {
 // Per-draw state.
 
 void Gpu::prepare() {
-    State& s = *st_;
-    if (textures_.size() > 4096) textures_.clear();  // before any stage holds a texture
+    State& st = *st_;
+    if (textures_.size() > 4096 || st.tris.size() > 50000 || st.batch.size() > 4096) {
+        flush();
+        if (textures_.size() > 4096) textures_.clear();  // nothing holds a texture now
+    }
+    DrawState& s = st.batch.emplace_back();
+    st.cur = &s;
     const uint32_t gen = bp_[0x00];
     s.nstages = int(bits(gen, 10, 4)) + 1;
     s.ntex = int(xr(0x3F) & 15);
@@ -989,8 +1011,7 @@ inline int div255(int x) { return (x + 128 + ((x + 128) >> 8)) >> 8; }
 // ---------------------------------------------------------------------------
 // Pixels: texture lookup, colour combining (TEV), alpha test, depth, blending.
 
-bool Gpu::shade(int x, int y, float zf, const float* attr) {
-    State& s = *st_;
+bool Gpu::shade(const DrawState& s, int x, int y, float zf, const float* attr) {
     const size_t at = size_t(y) * kEfbWidth + size_t(x);
     const uint32_t z = zf <= 0 ? 0 : zf >= 16777215.0f ? 0xFFFFFF : uint32_t(zf);
     const bool early = s.ztest && (s.early_z || s.trivial_alpha);
@@ -1188,6 +1209,8 @@ void Gpu::bp(uint32_t cmd) {
     }
     value = (bp_[reg] & ~bp_mask_) | (value & bp_mask_);
     bp_mask_ = 0xFFFFFF;
+    // Copies, draw-done, tokens and texture invalidation see all drawing so far.
+    if (reg == 0x45 || reg == 0x47 || reg == 0x48 || reg == 0x52 || reg == 0x66) flush();
     bp_[reg] = value;
     if (reg >= 0xE0 && reg <= 0xE7) {
         const int i = int(reg - 0xE0) / 2;

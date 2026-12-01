@@ -52,6 +52,7 @@ public:
 
     struct Vtx;  // a transformed vertex, in clip space
     struct Sv;   // a vertex on screen
+    struct DrawState;
     struct Texture {
         int width = 0, height = 0;
         std::vector<Rgba> texels;
@@ -66,10 +67,10 @@ private:
     void point(const Vtx& a);
     bool to_screen(const Vtx& v, Sv& out) const;
     void raster(const Sv& a, const Sv& b, const Sv& c, bool may_cull);
-    void flush();  // fill the triangles collected for a draw
+    void flush();  // fill the triangles collected so far
     void fill(const void* tri, int parts, int part, uint64_t& pixels);
     void prepare();  // per-draw state decoded from registers
-    bool shade(int x, int y, float z, const float* attr);  // true if the pixel was written
+    bool shade(const DrawState& s, int x, int y, float z, const float* attr);  // true if the pixel was written
     const Texture* texture(int map);
     void efb_copy(uint32_t trigger);
     void copy_to_texture(uint32_t trigger, int x0, int y0, int w, int h);
