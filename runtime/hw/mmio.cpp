@@ -12,7 +12,9 @@
 #include <cstdlib>
 #include <deque>
 #include <map>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 
 #include "fifo.h"
 #include "ios.h"
@@ -23,7 +25,7 @@ namespace {
 
 std::map<uint32_t, uint32_t> g_regs;          // keyed by 4-byte-aligned physical address
 std::map<uint32_t, MmioStats> g_stats;        // keyed by exact physical address
-std::mutex g_mutex;
+std::recursive_mutex g_mutex;  // recursive: the GPU thread's callbacks also run inside writes (no GPU thread)
 bool g_dsp_mail_valid = false;               // DSP->CPU mailbox has unread mail
 uint32_t g_dsp_mail = 0x8071FEED;            // what the DSP's boot code sends
 std::deque<uint32_t> g_dsp_outbox;           // further DSP->CPU mail, each with an interrupt
@@ -49,7 +51,20 @@ struct Ipc {
     std::deque<uint32_t> replies;  // requests answered but not yet handed back
 } g_ipc;
 // GPU: command stream parser and the pixel engine's interrupt register.
-gx::Fifo g_fifo;
+gx::Fifo& g_fifo = *new gx::Fifo;  // never destroyed: the GPU thread may still be drawing at exit
+
+// The GPU runs beside the CPU, as on the real console: gather-pipe bytes queue up
+// here and a thread of its own parses and draws them. "Draw done" and token
+// interrupts are raised when that thread reaches them, so the game waits for the
+// GPU exactly where it would on hardware. Without start_gpu_thread() (tests) the
+// bytes are handled at once.
+struct GpuQueue {
+    std::mutex m;
+    std::condition_variable work, idle;
+    std::vector<uint8_t> bytes;
+    bool busy = false, running = false;
+};
+GpuQueue& g_gpu_queue = *new GpuQueue;  // never destroyed: its thread waits on it until exit
 uint8_t* g_mem1 = nullptr;
 uint8_t* g_mem2 = nullptr;
 constexpr uint32_t kPeIrq = 0x0C00100A, kPeToken = 0x0C00100E;
@@ -59,7 +74,6 @@ struct Xfb {
     uint32_t address = 0, stride = 0;
     uint32_t width = 0, height = 0;
 } g_xfb;
-uint32_t g_bp[256]{};  // last value written to each BP register
 uint64_t g_frames = 0;  // copies out to a frame buffer
 constexpr uint16_t kPeTokenEnable = 0x01, kPeFinishEnable = 0x02, kPeToken_ = 0x04, kPeFinish = 0x08;
 uint32_t g_hollywood_irq = 0;  // latched Hollywood interrupt flags other than IPC
@@ -254,7 +268,15 @@ void gather_pipe_write(uint32_t v, int size) {
     uint32_t cp_base = uint32_t(read16_raw(0x0C000022)) << 16 | read16_raw(0x0C000020);
     bool linked = (read16_raw(0x0C000002) & 0x10) && (cp_base & 0x03FFFFE0u) == base;
     if (linked) {
-        g_fifo.write(v, size);
+        if (g_gpu_queue.running) {
+            {
+                std::lock_guard<std::mutex> q(g_gpu_queue.m);
+                for (int i = size - 1; i >= 0; --i) g_gpu_queue.bytes.push_back(uint8_t(v >> (8 * i)));
+            }
+            g_gpu_queue.work.notify_one();
+        } else {
+            g_fifo.write(v, size);
+        }
         // The GPU keeps up: read and write pointers meet, nothing is outstanding.
         for (uint32_t r : {0x0C000034u, 0x0C000038u}) write16_raw(r, uint16_t(at)), write16_raw(r + 2, uint16_t(at >> 16));
         write16_raw(0x0C000030, 0), write16_raw(0x0C000032, 0);
@@ -270,7 +292,8 @@ uint8_t* mem_ptr(uint32_t addr, uint32_t len) {
 
 void on_bp(uint32_t cmd) {
     uint32_t reg = cmd >> 24, value = cmd & 0xFFFFFF;
-    g_bp[reg] = value;
+    if (reg != 0x45 && reg != 0x47 && reg != 0x48) return;
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     uint16_t pe = read16_raw(kPeIrq);
     if (reg == 0x45) pe |= kPeFinish;                        // PE_DONE: drawing finished
     if (reg == 0x47 || reg == 0x48) write16_raw(kPeToken, uint16_t(value));  // PE_TOKEN(_INT)
@@ -344,7 +367,7 @@ void special_write(uint32_t a, int size, uint32_t v) {
 }  // namespace
 
 uint32_t read(uint32_t ea, int size) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     uint32_t a = phys(ea);
     auto& st = g_stats[a];
     ++st.reads;
@@ -355,7 +378,7 @@ uint32_t read(uint32_t ea, int size) {
 }
 
 void write(uint32_t ea, uint32_t value, int size) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     uint32_t a = phys(ea);
     auto& st = g_stats[a];
     ++st.writes;
@@ -366,7 +389,7 @@ void write(uint32_t ea, uint32_t value, int size) {
 }
 
 void set_memory(uint8_t* mem1, uint8_t* mem2) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_mem1 = mem1, g_mem2 = mem2;
     g_fifo.memory = [](uint32_t addr, uint32_t len) -> const uint8_t* {
         uint32_t p = addr & 0x3FFFFFFF;
@@ -378,13 +401,42 @@ void set_memory(uint8_t* mem1, uint8_t* mem2) {
     g_fifo.gpu.memory = mem_ptr;
     // The renderer copied a finished picture out: remember where, for presentation.
     g_fifo.gpu.on_xfb_copy = [](uint32_t addr, uint32_t stride, uint32_t width, uint32_t height) {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
         g_xfb = {addr, stride, width, height};
         ++g_frames;
     };
 }
 
+void start_gpu_thread() {
+    if (g_gpu_queue.running) return;
+    g_gpu_queue.running = true;
+    std::thread([] {
+        std::vector<uint8_t> work;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> q(g_gpu_queue.m);
+                g_gpu_queue.work.wait(q, [] { return !g_gpu_queue.bytes.empty(); });
+                work.swap(g_gpu_queue.bytes);
+                g_gpu_queue.busy = true;
+            }
+            g_fifo.write_bytes(work.data(), work.size());
+            work.clear();
+            {
+                std::lock_guard<std::mutex> q(g_gpu_queue.m);
+                g_gpu_queue.busy = false;
+                if (g_gpu_queue.bytes.empty()) g_gpu_queue.idle.notify_all();
+            }
+        }
+    }).detach();
+}
+
+void gpu_sync() {
+    std::unique_lock<std::mutex> q(g_gpu_queue.m);
+    g_gpu_queue.idle.wait(q, [] { return g_gpu_queue.bytes.empty() && !g_gpu_queue.busy; });
+}
+
 std::string summary() {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     char b[128];
     std::snprintf(b, sizeof b, "video: frame buffer %ux%u at %08X, %llu frames copied\n", g_xfb.width, g_xfb.height,
                   g_xfb.address, (unsigned long long)g_frames);
@@ -392,12 +444,12 @@ std::string summary() {
 }
 
 uint32_t pending_interrupts() {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     return pi_cause() & get_word(0x0C003004) & 0xFFFF;
 }
 
 void tick() {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     uint64_t now = micros();
     if (now >= g_next_vi_us) {
         g_next_vi_us = now + kFrameUs;
@@ -415,8 +467,14 @@ void tick() {
                 std::fprintf(stderr, "[video] showing %ux%u from %08X (stride %u)\n", g_xfb.width, g_xfb.height, addr,
                              g_xfb.stride);
             }
-            if (const uint8_t* p = mem_ptr(addr, g_xfb.stride * g_xfb.height))
-                video::present(p, int(g_xfb.width), int(g_xfb.height), int(g_xfb.stride));
+            // Convert only when there is something new to show; the window keeps the last picture.
+            static uint64_t shown_frames = ~0ull;
+            static uint32_t shown_addr = 0;
+            if (g_frames != shown_frames || addr != shown_addr) {
+                shown_frames = g_frames, shown_addr = addr;
+                if (const uint8_t* p = mem_ptr(addr, g_xfb.stride * g_xfb.height))
+                    video::present(p, int(g_xfb.width), int(g_xfb.height), int(g_xfb.stride));
+            }
         }
         // Vertical retrace: raise display interrupt 0 if the game enabled it.
         uint32_t w = get_word(0x0C002030);
@@ -436,7 +494,7 @@ void tick() {
 }
 
 std::vector<std::pair<uint32_t, MmioStats>> stats() {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     return {g_stats.begin(), g_stats.end()};
 }
 

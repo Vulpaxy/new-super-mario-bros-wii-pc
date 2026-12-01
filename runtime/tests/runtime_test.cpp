@@ -268,6 +268,17 @@ int main(int argc, char** argv) {
     ppc::write16(ctx, 0xCC000002, 0x0001);
     gp8(0x61), gp32(0x45000002);
     CHECK(hw::pending_interrupts() == 0 && ppc::read32(ctx, 0xCC003014) == 0x00500005);
+    // The GPU on its own thread: a clear-and-copy then PE_DONE; once it has caught up
+    // the finish interrupt is raised and the copy is counted.
+    ppc::write32(ctx, 0xCC00300C, 0x00400000), ppc::write32(ctx, 0xCC003010, 0x0040FFFC), ppc::write32(ctx, 0xCC003014, 0x00400000);
+    ppc::write16(ctx, 0xCC000002, 0x0011);
+    hw::start_gpu_thread();
+    bp(0x52004800);
+    gp8(0x61), gp32(0x45000002);
+    hw::gpu_sync();
+    CHECK(hw::pending_interrupts() == 0x400);
+    ppc::write16(ctx, 0xCC00100A, 0x000A);
+    CHECK(hw::summary().find("4 frame copies") != std::string::npos);
     ppc::write32(ctx, 0xCC003004, 0);
     std::printf("interrupts ok\n");
 

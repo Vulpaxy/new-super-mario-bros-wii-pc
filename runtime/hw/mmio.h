@@ -17,6 +17,10 @@ std::vector<std::pair<uint32_t, MmioStats>> stats();
 
 // Guest memory, for devices that read it (GPU display lists).
 void set_memory(uint8_t* mem1, uint8_t* mem2);
+// Runs the GPU on a thread of its own (the game). Without it, commands are handled
+// as they are written (tests). gpu_sync() waits until the GPU has caught up.
+void start_gpu_thread();
+void gpu_sync();
 // One-line summaries for the watchdog report.
 std::string summary();
 

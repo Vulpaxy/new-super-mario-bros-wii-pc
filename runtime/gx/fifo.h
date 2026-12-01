@@ -30,6 +30,7 @@ public:
     Gpu gpu;
 
     void write(uint32_t value, int size);  // a gather-pipe write of 1, 2 or 4 bytes
+    void write_bytes(const uint8_t* data, size_t len);
     const FifoStats& stats() const { return stats_; }
     std::string summary() const;
 

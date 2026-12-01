@@ -81,8 +81,14 @@ void Fifo::run(const uint8_t* data, size_t len, int depth) {
 }
 
 void Fifo::write(uint32_t value, int size) {
-    for (int i = size - 1; i >= 0; --i) pending_.push_back(uint8_t(value >> (8 * i)));
-    stats_.bytes += uint64_t(size);
+    uint8_t b[4];
+    for (int i = 0; i < size; ++i) b[i] = uint8_t(value >> (8 * (size - 1 - i)));
+    write_bytes(b, size_t(size));
+}
+
+void Fifo::write_bytes(const uint8_t* data, size_t len) {
+    pending_.insert(pending_.end(), data, data + len);
+    stats_.bytes += uint64_t(len);
     size_t at = 0;
     while (at < pending_.size()) {
         size_t n = command(pending_.data() + at, pending_.size() - at, 0);

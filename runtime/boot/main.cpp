@@ -274,6 +274,7 @@ int main(int argc, char** argv) {
     setup_low_memory(ctx, game);
     ios::init(ctx.mem1, ctx.mem2, game, nand);
     hw::set_memory(ctx.mem1, ctx.mem2);
+    if (!std::getenv("NSMBW_SYNC_GPU")) hw::start_gpu_thread();  // set to draw on the game thread (debugging)
     ppc::hle_init(game.string());
     g_ctx = &ctx;
     if (!no_window && !video::open("New Super Mario Bros. Wii", 640, 456))

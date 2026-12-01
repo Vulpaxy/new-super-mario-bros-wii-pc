@@ -1219,6 +1219,15 @@ void Gpu::clear_efb(int x0, int y0, int w, int h) {
     const bool rgb = bp_[0x41] & 8, alpha = bp_[0x41] & 0x10, z = bp_[0x40] & 0x10;
     const Rgba c = {uint8_t(bp_[0x4F]), uint8_t(bp_[0x50] >> 8), uint8_t(bp_[0x50]), uint8_t(bp_[0x4F] >> 8)};
     const uint32_t zv = bp_[0x51] & 0xFFFFFF;
+    if (rgb && alpha) {  // the usual case: whole rows at once
+        const int x1 = std::min(kEfbWidth, x0 + w);
+        for (int y = y0; y < y0 + h && y < kEfbHeight; ++y) {
+            const size_t row = size_t(y) * kEfbWidth;
+            std::fill(color_.begin() + std::ptrdiff_t(row + size_t(x0)), color_.begin() + std::ptrdiff_t(row + size_t(x1)), c);
+            if (z) std::fill(depth_.begin() + std::ptrdiff_t(row + size_t(x0)), depth_.begin() + std::ptrdiff_t(row + size_t(x1)), zv);
+        }
+        return;
+    }
     for (int y = y0; y < y0 + h && y < kEfbHeight; ++y)
         for (int x = x0; x < x0 + w && x < kEfbWidth; ++x) {
             const size_t at = size_t(y) * kEfbWidth + size_t(x);
