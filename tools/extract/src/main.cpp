@@ -122,6 +122,15 @@ void print_header(const uint8_t* header, const std::string& format) {
         std::fprintf(stderr, "warning: this does not look like New Super Mario Bros. Wii (SMNxxx)\n");
 }
 
+std::string sniff_format(const std::string& path) {
+    char m[4]{};
+    std::ifstream(path, std::ios::binary).read(m, 4);
+    if (std::memcmp(m, "RVZ\x01", 4) == 0) return "RVZ";
+    if (std::memcmp(m, "WIA\x01", 4) == 0) return "WIA";
+    if (std::memcmp(m, "\x01\xC0\x0B\xB1", 4) == 0) return "GCZ";
+    return "other";
+}
+
 int usage() {
     std::fprintf(stderr,
                  "usage: nsmbw-extract <disc image> <output dir> [--dolphin <folder>]... [--info] [--builtin]\n"
@@ -232,7 +241,7 @@ int main(int argc, char** argv) {
     std::error_code ec;
     fs::create_directories(out, ec);
     fs::path tool = builtin_only ? fs::path() : find_dolphin_tool(dolphin_dirs);
-    std::string format = disc ? disc->format_name() : "other";
+    std::string format = disc ? disc->format_name() : sniff_format(positional[0]);
     if (!tool.empty()) {
         std::printf("Extracting with %s...\n", tool.string().c_str());
         if (!extract_with_dolphin_tool(tool, positional[0], out, err)) {

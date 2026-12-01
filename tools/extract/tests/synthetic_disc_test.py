@@ -170,7 +170,8 @@ def check_dolphin_tool_path(exe, tmp, files):
         assert f.read() == b"DOL"
     assert not os.path.exists(os.path.join(out, ".dolphintool-tmp"))
     with open(os.path.join(out, "disc.txt")) as f:
-        assert "game_id=SMNE01" in f.read() and True
+        txt = f.read()
+        assert "game_id=SMNE01" in txt and "format=RVZ" in txt, txt
     print("ok DolphinTool")
 
 
