@@ -19,6 +19,7 @@
 
 #include "dol.h"
 #include "emit.h"
+#include "rel.h"
 
 namespace fs = std::filesystem;
 using namespace recomp;
@@ -64,6 +65,9 @@ std::string hexaddr(uint32_t a) {
     std::snprintf(b, sizeof b, "0x%08Xu", a);
     return b;
 }
+
+// REL modules are linked to end just below the IPC buffer at the top of MEM2.
+constexpr uint32_t kRelRegionEnd = 0x933E0000;
 
 // Conservative: true if the instruction may write GPR r.
 bool writes_gpr(uint32_t raw, uint32_t r) {
@@ -235,17 +239,18 @@ void find_sdk_functions(const Dol& dol, const Funcs& funcs, std::map<uint32_t, s
 
 int main(int argc, char** argv) {
     std::vector<std::string> pos;
-    std::string symbols_path, hle_path;
+    std::string symbols_path, hle_path, rels_path;
     size_t chunk = 2000;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--symbols" && i + 1 < argc) symbols_path = argv[++i];
         else if (a == "--hle" && i + 1 < argc) hle_path = argv[++i];
+        else if (a == "--rels" && i + 1 < argc) rels_path = argv[++i];
         else if (a == "--chunk" && i + 1 < argc) chunk = std::max<size_t>(1, std::stoul(argv[++i]));
         else pos.push_back(a);
     }
     if (pos.size() != 2) {
-        std::fprintf(stderr, "usage: nsmbw-recomp <main.dol> <output dir> [--symbols <file>] [--hle <file>] [--chunk <n>]\n");
+        std::fprintf(stderr, "usage: nsmbw-recomp <main.dol> <output dir> [--symbols <file>] [--hle <file>] [--rels <folder>] [--chunk <n>]\n");
         return 2;
     }
     Dol dol;
@@ -260,6 +265,37 @@ int main(int argc, char** argv) {
     std::map<uint32_t, std::string> hle;
     if (!hle_path.empty()) load_symbols(hle_path, hle);
     for (auto& [a, n] : hle) symbols.emplace(a, n);
+
+    // REL modules (files/rels): linked at fixed addresses below the IPC buffer in MEM2
+    // and translated together with main.dol.
+    std::vector<rel::Module> modules;
+    uint32_t rel_region = 0;
+    if (!rels_path.empty()) {
+        modules = rel::load_folder(rels_path, err);
+        if (err.empty() && !modules.empty()) rel_region = rel::link_all(modules, kRelRegionEnd, err);
+        if (!err.empty()) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+        for (const auto& m : modules) {
+            for (const auto& sec : rel::sections(m)) {
+                if (sec.address < m.address || sec.address - m.address + uint64_t(sec.size) > m.image.size()) continue;  // bss
+                Section s;
+                s.address = sec.address;
+                s.is_text = sec.exec;
+                s.data.assign(m.image.begin() + (sec.address - m.address), m.image.begin() + (sec.address - m.address + sec.size));
+                dol.sections.push_back(std::move(s));
+            }
+            const char* kinds[] = {"prolog", "epilog", "unresolved"};
+            for (int k = 0; k < 3; ++k) {
+                uint32_t a = uint32_t(m.image[0x34 + 4 * k]) << 24 | uint32_t(m.image[0x35 + 4 * k]) << 16 |
+                             uint32_t(m.image[0x36 + 4 * k]) << 8 | m.image[0x37 + 4 * k];
+                if (a) symbols.emplace(a, m.name + "_" + kinds[k]);
+            }
+            std::printf("module %s (id %u): %08X, %zu bytes, bss %08X +%X\n", m.name.c_str(), m.id, m.address,
+                        m.image.size(), m.bss_address, m.bss_size);
+        }
+    }
 
     auto funcs = discover(dol, symbols);
     std::set<uint32_t> func_starts;
@@ -366,7 +402,14 @@ int main(int argc, char** argv) {
         t << "};\nconst uint32_t kFunctionCount = " << funcs.size() << ";\n";
         t << "const HleEntry kHleTable[] = {\n";
         for (auto& [a, n] : hle) t << "    {" << hexaddr(a) << ", \"" << n << "\"},\n";
-        t << "    {0, nullptr}\n};\n}  // namespace ppc\n";
+        t << "    {0, nullptr}\n};\n";
+        // REL modules: where each was linked, so the runtime places it there too.
+        t << "const RelModuleEntry kRelModules[] = {\n";
+        for (auto& m : modules)
+            t << "    {" << m.id << "u, " << hexaddr(m.address) << ", " << hexaddr(m.bss_address) << ", " << m.bss_size << "u, "
+              << m.image.size() << "u, \"" << m.name << "\"},\n";
+        t << "    {0, 0, 0, 0, 0, nullptr}\n};\nconst uint32_t kRelRegionStart = " << hexaddr(rel_region) << ";\n";
+        t << "}  // namespace ppc\n";
     }
 
     std::vector<std::pair<uint64_t, std::string>> sorted;

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "ios.h"
+#include "rel.h"
 #include "mmio.h"
 #include "ppc_context.h"
 
@@ -265,5 +266,55 @@ int main(int argc, char** argv) {
 
     fs::remove_all(game);
     std::printf("ios ok\n");
+
+    // --- REL: LZ11, then link a module with a self-reference and a call into main.dol.
+    {
+        // "abcabcabc" = 3 literals + back-reference (length 6, distance 3).
+        std::vector<uint8_t> lz = {0x11, 9, 0, 0, 0x10, 'a', 'b', 'c', 0x50, 0x02};
+        auto out = rel::decompress(lz);
+        CHECK(std::string(out.begin(), out.end()) == "abcabcabc");
+
+        std::vector<uint8_t> m(0x200, 0);
+        put32(m, 0, 7);           // id
+        put32(m, 0x0C, 3);        // sections: 0 null, 1 text, 2 data
+        put32(m, 0x10, 0x40);     // section table
+        put32(m, 0x1C, 1);        // version
+        put32(m, 0x20, 0x10);     // bss size (section 3 would be bss; none here)
+        put32(m, 0x28, 0x100);    // imports
+        put32(m, 0x2C, 16);
+        m[0x30] = 1;              // prolog in section 1
+        put32(m, 0x34, 0);
+        put32(m, 0x48, 0x80 | 1), put32(m, 0x4C, 8);   // text at 0x80 (exec), 8 bytes
+        put32(m, 0x50, 0xA0), put32(m, 0x54, 4);        // data at 0xA0
+        put32(m, 0x80, 0x48000001);                     // bl <relocated>
+        put32(m, 0x100, 7), put32(m, 0x104, 0x120);     // imports from itself
+        put32(m, 0x108, 0), put32(m, 0x10C, 0x150);     // imports from main.dol
+        // self: in section 2 at +0, ADDR32 -> section 1 + 4
+        put32(m, 0x120, 0x0000CA02), put32(m, 0x124, 0);       // SECTION 2
+        put32(m, 0x128, 0x00000101), put32(m, 0x12C, 4);       // ADDR32 sec 1 +4
+        put32(m, 0x130, 0x0000CB00), put32(m, 0x134, 0);       // END
+        // main.dol: in section 1 at +0, REL24 -> 0x80004000
+        put32(m, 0x150, 0x0000CA01), put32(m, 0x154, 0);
+        put32(m, 0x158, 0x00000A00), put32(m, 0x15C, 0x80004000);
+        put32(m, 0x160, 0x0000CB00), put32(m, 0x164, 0);
+        fs::path dir = fs::path(argc > 1 ? argv[1] : ".") / "runtime_test_rels";
+        fs::create_directories(dir);
+        std::ofstream(dir / "test.rel", std::ios::binary).write((char*)m.data(), m.size());
+        std::string err;
+        auto mods = rel::load_folder(dir, err);
+        CHECK(err.empty() && mods.size() == 1);
+        uint32_t start = rel::link_all(mods, 0x933E0000, err);
+        CHECK(err.empty() && start == mods[0].address && start < 0x933E0000);
+        const auto& L = mods[0];
+        auto rd = [&](uint32_t off) { return uint32_t(L.image[off]) << 24 | L.image[off + 1] << 16 | L.image[off + 2] << 8 | L.image[off + 3]; };
+        CHECK(rd(0xA0) == L.address + 0x84);                                     // ADDR32 to own text
+        CHECK(rd(0x80) == (0x48000001 | ((0x80004000 - (L.address + 0x80)) & 0x03FFFFFC)));  // REL24 to main.dol
+        CHECK(rd(0x34) == L.address + 0x80);                                     // prolog absolute
+        CHECK(rd(0x48) == L.address + 0x81);                                     // section offsets absolute (exec bit kept)
+        auto secs = rel::sections(L);
+        CHECK(secs.size() == 2 && secs[0].exec && secs[0].address == L.address + 0x80);
+        fs::remove_all(dir);
+        std::printf("rel ok\n");
+    }
     return 0;
 }

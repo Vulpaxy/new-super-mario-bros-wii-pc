@@ -141,7 +141,8 @@ void setup_low_memory(ppc::Context& ctx, const fs::path& game) {
     put32(ctx, 0x8000311C, ppc::kMem2Size);
     put32(ctx, 0x80003120, 0x93400000);  // end of usable MEM2
     put32(ctx, 0x80003124, 0x90000800);  // MEM2 arena lo
-    put32(ctx, 0x80003128, 0x933E0000);  // MEM2 arena hi
+    // MEM2 arena hi: below the REL modules the recompiler placed at the top of MEM2.
+    put32(ctx, 0x80003128, ppc::kRelRegionStart ? ppc::kRelRegionStart : 0x933E0000);
     put32(ctx, 0x80003130, 0x933E0000);  // IPC buffer lo
     put32(ctx, 0x80003134, 0x93400000);  // IPC buffer hi
     put32(ctx, 0x80003138, 0x00000011);  // Hollywood version
@@ -271,6 +272,7 @@ int main(int argc, char** argv) {
     setup_low_memory(ctx, game);
     ios::init(ctx.mem1, ctx.mem2, game, nand);
     hw::set_memory(ctx.mem1, ctx.mem2);
+    ppc::hle_init(game.string());
     g_ctx = &ctx;
     ppc::runtime_init(ctx);
     ctx.gpr[1] = 0x816FFFF0;  // provisional stack until the game sets its own

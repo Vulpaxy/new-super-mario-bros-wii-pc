@@ -37,6 +37,7 @@ uint32_t read_timebase(Context& ctx, int upper);
 [[noreturn]] void halt_forever(Context& ctx, uint32_t addr);
 // High-level replacement for a game function listed in the HLE table. Returns true if handled.
 bool hle_dispatch(Context& ctx, uint32_t addr);
+void hle_init(const std::string& game_root);  // extracted game folder (for REL modules)
 
 // Interrupt check: generated code runs PPC_POLL() at loop back-edges and calls poll()
 // directly when mtmsr turns interrupts on.
@@ -89,6 +90,13 @@ struct HleEntry {
     const char* name;
 };
 extern const HleEntry kHleTable[];
+// REL modules the recompiler linked at fixed addresses, terminated by a null name.
+struct RelModuleEntry {
+    uint32_t id, address, bss_address, bss_size, image_size;
+    const char* name;
+};
+extern const RelModuleEntry kRelModules[];
+extern const uint32_t kRelRegionStart;  // 0 if there are none
 // Runtime hook: the recompiled function at target (bctr/bctrl/blrl and unknown branches).
 Function lookup_function(Context& ctx, uint32_t target);
 inline void call_indirect(Context& ctx, uint32_t target) { lookup_function(ctx, target)(ctx); }

@@ -2,11 +2,14 @@
 // The recompiler puts `if (ppc::hle_dispatch(ctx, addr)) return;` at the top of
 // each listed function; handlers here run instead of the recompiled body.
 #include <cstdio>
+#include <filesystem>
+#include <vector>
 #include <cstring>
 #include <string>
 #include <unordered_map>
 
 #include "ppc_context.h"
+#include "rel.h"
 
 namespace ppc {
 namespace {
@@ -83,6 +86,57 @@ bool os_panic(Context& c) {
     halt_forever(c, c.lr);
 }
 
+// --- REL modules ---------------------------------------------------------------
+// The recompiler linked every module at a fixed address (kRelModules). When the game
+// links a module it has read into its heap, the pre-linked image is copied to that
+// address instead, the module's header in the heap is given the same (absolute)
+// fields OSLink would set, and the module joins the SDK's module list. The heap copy
+// itself is not used.
+std::filesystem::path g_game_root;
+std::vector<rel::Module> g_modules;  // linked once, on first use
+
+bool os_link(Context& c) {
+    uint32_t hdr = c.gpr[3], id = read32(c, hdr);
+    if (g_modules.empty()) {
+        std::string err;
+        g_modules = rel::load_folder(g_game_root / "files" / "rels", err);
+        if (err.empty() && !g_modules.empty()) rel::link_all(g_modules, 0x933E0000, err);
+        if (!err.empty()) std::fprintf(stderr, "[rel] %s\n", err.c_str());
+    }
+    const rel::Module* m = nullptr;
+    for (auto& mod : g_modules)
+        if (mod.id == id) m = &mod;
+    const RelModuleEntry* e = nullptr;
+    for (const RelModuleEntry* t = kRelModules; t->name; ++t)
+        if (t->id == id) e = t;
+    if (!m || !e || e->address != m->address) {
+        std::fprintf(stderr, "[rel] module %u at %08X was not recompiled (regenerate with --rels <game>/files/rels)\n", id, hdr);
+        halt_forever(c, c.lr);
+    }
+    for (size_t i = 0; i < m->image.size(); ++i) write8(c, m->address + uint32_t(i), m->image[i]);
+    for (uint32_t i = 0; i < m->bss_size; ++i) write8(c, m->bss_address + i, 0);
+    // Header in the game's copy: everything after the list links, from the linked image.
+    for (uint32_t off = 0x0C; off < 0x4C && off < m->image.size(); ++off) write8(c, hdr + off, m->image[off]);
+    // Append to the module list (head 0x800030C8, tail 0x800030CC).
+    uint32_t tail = read32(c, 0x800030CC);
+    if (tail) write32(c, tail + 4, hdr);
+    else write32(c, 0x800030C8, hdr);
+    write32(c, hdr + 4, 0);
+    write32(c, hdr + 8, tail);
+    write32(c, 0x800030CC, hdr);
+    std::fprintf(stderr, "[rel] linked %s (id %u) at %08X, bss %08X; prolog %08X\n", m->name.c_str(), id, m->address,
+                 m->bss_address, read32(c, hdr + rel::kPrologOffset));
+    c.gpr[3] = 1;
+    return true;
+}
+
+// Unlinking would undo relocations in the fixed image; modules simply stay.
+bool os_unlink(Context& c) {
+    std::fprintf(stderr, "[rel] module %u unlink ignored\n", read32(c, c.gpr[3]));
+    c.gpr[3] = 1;
+    return true;
+}
+
 // Cache maintenance has no meaning on PC.
 bool no_op(Context&) { return true; }
 
@@ -93,6 +147,9 @@ const std::unordered_map<std::string, Handler>& handlers_by_name() {
         {"DCFlushRange", no_op},
         {"DCStoreRange", no_op},
         {"DCInvalidateRange", no_op},
+        {"OSLink", os_link},
+        {"OSLinkFixed", os_link},
+        {"OSUnlink", os_unlink},
         {"OSSaveContext", hle_os_save_context},
         {"OSLoadContext", hle_os_load_context},
     };
@@ -118,6 +175,8 @@ const std::unordered_map<uint32_t, Handler>& handlers_by_address() {
 }
 
 }  // namespace
+
+void hle_init(const std::string& game_root) { g_game_root = game_root; }
 
 bool hle_dispatch(Context& ctx, uint32_t addr) {
     auto it = handlers_by_address().find(addr);
