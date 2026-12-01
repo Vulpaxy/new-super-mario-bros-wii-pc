@@ -1,0 +1,14 @@
+# Never commit game data or anything generated from it
+build/
+out/
+game/
+*.iso
+*.wbfs
+*.rvz
+*.ciso
+*.wia
+*.dol
+*.rel
+*.arc
+*.szs
+generated/
