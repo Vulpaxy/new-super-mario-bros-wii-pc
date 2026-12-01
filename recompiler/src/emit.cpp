@@ -197,6 +197,8 @@ EmitResult emit_op31(uint32_t addr, const Fields& f) {
         return ok("mftb", fmt("r[%u] = ppc::read_timebase(ctx, %d);", d, tbr == 269 ? 1 : 0));
     }
     case 83: return ok("mfmsr", fmt("r[%u] = ctx.msr;", d));
+    case 595: case 659: return ok("mfsr", fmt("r[%u] = 0u; /* segment registers unused */", d));
+    case 210: case 242: return ok("mtsr", "/* segment registers unused */");
     case 146: return ok("mtmsr", fmt("ctx.msr = r[%u];", d));
     case 86: case 54: case 470: case 982: case 598: case 854: case 278: case 246:
         return ok("cache/sync", "/* cache or sync: no-op */");
@@ -283,6 +285,75 @@ EmitResult emit_fp59(uint32_t addr, const Fields& f) {
     default: break;
     }
     return unimpl(addr, f.raw, fmt("op59.%u", f.xo5()));
+}
+
+
+// Paired-single arithmetic (primary opcode 4). Results are computed into temporaries
+// first because the destination may alias a source.
+EmitResult emit_ps(uint32_t addr, const Fields& f) {
+    uint32_t d = f.rd(), a = f.ra(), b = f.rb(), c = f.rc();
+    auto pair = [&](const char* mn, const std::string& e0, const std::string& e1) {
+        return ok(mn, fmt("{ double t0 = ppc::rnd(%s), t1 = ppc::rnd(%s); f[%u] = t0; ctx.ps1[%u] = t1; }",
+                          e0.c_str(), e1.c_str(), d, d));
+    };
+    auto A0 = fmt("f[%u]", a), A1 = fmt("ctx.ps1[%u]", a);
+    auto B0 = fmt("f[%u]", b), B1 = fmt("ctx.ps1[%u]", b);
+    auto C0 = fmt("f[%u]", c), C1 = fmt("ctx.ps1[%u]", c);
+    auto bin = [&](const char* mn, const char* op, const std::string& x0, const std::string& x1,
+                   const std::string& y0, const std::string& y1) {
+        return pair(mn, x0 + " " + op + " " + y0, x1 + " " + op + " " + y1);
+    };
+    auto fma3 = [&](const char* mn, bool neg, bool sub, const std::string& c0, const std::string& c1) {
+        auto one = [&](const std::string& x, const std::string& y, const std::string& z) {
+            std::string e = "std::fma(" + x + ", " + y + ", " + (sub ? "-" : "") + z + ")";
+            return neg ? "-" + e : e;
+        };
+        return pair(mn, one(A0, c0, B0), one(A1, c1, B1));
+    };
+    switch (f.xo5()) {
+    case 10: return ok("ps_sum0", fmt("{ double t0 = ppc::rnd(f[%u] + ctx.ps1[%u]), t1 = ctx.ps1[%u]; f[%u] = t0; ctx.ps1[%u] = t1; }", a, b, c, d, d));
+    case 11: return ok("ps_sum1", fmt("{ double t0 = f[%u], t1 = ppc::rnd(f[%u] + ctx.ps1[%u]); f[%u] = t0; ctx.ps1[%u] = t1; }", c, a, b, d, d));
+    case 12: return bin("ps_muls0", "*", A0, A1, C0, C0);
+    case 13: return bin("ps_muls1", "*", A0, A1, C1, C1);
+    case 14: return pair("ps_madds0", "std::fma(" + A0 + ", " + C0 + ", " + B0 + ")", "std::fma(" + A1 + ", " + C0 + ", " + B1 + ")");
+    case 15: return pair("ps_madds1", "std::fma(" + A0 + ", " + C1 + ", " + B0 + ")", "std::fma(" + A1 + ", " + C1 + ", " + B1 + ")");
+    case 18: return bin("ps_div", "/", A0, A1, B0, B1);
+    case 20: return bin("ps_sub", "-", A0, A1, B0, B1);
+    case 21: return bin("ps_add", "+", A0, A1, B0, B1);
+    case 23: return pair("ps_sel", A0 + " >= 0.0 ? " + C0 + " : " + B0, A1 + " >= 0.0 ? " + C1 + " : " + B1);
+    case 24: return pair("ps_res", "1.0 / " + B0, "1.0 / " + B1);
+    case 25: return bin("ps_mul", "*", A0, A1, C0, C1);
+    case 26: return pair("ps_rsqrte", "1.0 / std::sqrt(" + B0 + ")", "1.0 / std::sqrt(" + B1 + ")");
+    case 28: return fma3("ps_msub", false, true, C0, C1);
+    case 29: return fma3("ps_madd", false, false, C0, C1);
+    case 30: return fma3("ps_nmsub", true, true, C0, C1);
+    case 31: return fma3("ps_nmadd", true, false, C0, C1);
+    default: break;
+    }
+    uint32_t xo6 = (f.raw >> 1) & 0x3F;
+    if (xo6 == 6 || xo6 == 7 || xo6 == 38 || xo6 == 39) {
+        bool store = xo6 & 1, upd = xo6 >= 38, w = (f.raw >> 10) & 1;
+        uint32_t i = (f.raw >> 7) & 7;
+        std::string ea = (upd ? fmt("r[%u]", a) : base(a)) + fmt(" + r[%u]", b);
+        std::string act = fmt("ppc::%s(ctx, ea, %u, %s, %u);", store ? "psq_store" : "psq_load", d, w ? "true" : "false", i);
+        static const char* names[] = {"psq_lx", "psq_stx", "psq_lux", "psq_stux"};
+        return load_store(names[(store ? 1 : 0) + (upd ? 2 : 0)], d, a, ea, upd, act);
+    }
+    switch (f.xo10()) {
+    case 0: case 32: return ok("ps_cmp0", fmt("ppc::fcmp(ctx, %u, f[%u], f[%u]);", f.crfd(), a, b));
+    case 64: case 96: return ok("ps_cmp1", fmt("ppc::fcmp(ctx, %u, ctx.ps1[%u], ctx.ps1[%u]);", f.crfd(), a, b));
+    case 40: return ok("ps_neg", fmt("{ double t0 = -f[%u], t1 = -ctx.ps1[%u]; f[%u] = t0; ctx.ps1[%u] = t1; }", b, b, d, d));
+    case 72: return ok("ps_mr", fmt("{ double t0 = f[%u], t1 = ctx.ps1[%u]; f[%u] = t0; ctx.ps1[%u] = t1; }", b, b, d, d));
+    case 136: return ok("ps_nabs", fmt("{ double t0 = -std::fabs(f[%u]), t1 = -std::fabs(ctx.ps1[%u]); f[%u] = t0; ctx.ps1[%u] = t1; }", b, b, d, d));
+    case 264: return ok("ps_abs", fmt("{ double t0 = std::fabs(f[%u]), t1 = std::fabs(ctx.ps1[%u]); f[%u] = t0; ctx.ps1[%u] = t1; }", b, b, d, d));
+    case 528: return ok("ps_merge00", fmt("{ double t0 = f[%u], t1 = f[%u]; f[%u] = t0; ctx.ps1[%u] = t1; }", a, b, d, d));
+    case 560: return ok("ps_merge01", fmt("{ double t0 = f[%u], t1 = ctx.ps1[%u]; f[%u] = t0; ctx.ps1[%u] = t1; }", a, b, d, d));
+    case 592: return ok("ps_merge10", fmt("{ double t0 = ctx.ps1[%u], t1 = f[%u]; f[%u] = t0; ctx.ps1[%u] = t1; }", a, b, d, d));
+    case 624: return ok("ps_merge11", fmt("{ double t0 = ctx.ps1[%u], t1 = ctx.ps1[%u]; f[%u] = t0; ctx.ps1[%u] = t1; }", a, b, d, d));
+    case 1014: return ok("dcbz_l", fmt("{ uint32_t ea = (%s + r[%u]) & ~31u; for (uint32_t i = 0; i < 32; i += 4) ppc::write32(ctx, ea + i, 0); }", base(a).c_str(), b));
+    default: break;
+    }
+    return unimpl(addr, f.raw, fmt("ps.%u", f.xo10()));
 }
 
 }  // namespace
@@ -372,6 +443,7 @@ EmitResult emit_instruction(uint32_t addr, uint32_t raw, const EmitEnv& env) {
             return ok("bctr", guarded("", cond, "goto bctr_dispatch_;"));
         case 0: return ok("mcrf", fmt("ppc::set_cr_field(ctx, %u, ctx.cr >> %u);", f.crfd(), 28 - 4 * f.crfs()));
         case 150: return ok("isync", "/* isync */");
+        case 50: return ok("rfi", "return; /* rfi: exception handlers are replaced by the runtime */");
         default: break;
         }
         const char* op = nullptr;
@@ -420,11 +492,16 @@ EmitResult emit_instruction(uint32_t addr, uint32_t raw, const EmitEnv& env) {
         return load_store(mn, d, a, ea, upd, act);
     }
 
-    case 4: return unimpl(addr, raw, fmt("ps.%u", f.xo10()));
-    case 56: return unimpl(addr, raw, "psq_l");
-    case 57: return unimpl(addr, raw, "psq_lu");
-    case 60: return unimpl(addr, raw, "psq_st");
-    case 61: return unimpl(addr, raw, "psq_stu");
+    case 4: return emit_ps(addr, f);
+    case 56: case 57: case 60: case 61: {
+        bool upd = f.op() & 1, store = f.op() >= 60, w = (raw >> 15) & 1;
+        uint32_t i = (raw >> 12) & 7;
+        int32_t disp = int32_t(raw << 20) >> 20;  // 12-bit signed
+        std::string ea = (upd ? fmt("r[%u]", a) : base(a)) + " + " + hex(uint32_t(disp));
+        std::string act = fmt("ppc::%s(ctx, ea, %u, %s, %u);", store ? "psq_store" : "psq_load", d, w ? "true" : "false", i);
+        static const char* names[] = {"psq_l", "psq_lu", "", "", "psq_st", "psq_stu"};
+        return load_store(names[f.op() - 56], d, a, ea, upd, act);
+    }
     case 17: return unimpl(addr, raw, "sc");
     case 3: return unimpl(addr, raw, "twi");
     default: break;

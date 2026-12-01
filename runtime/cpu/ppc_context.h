@@ -162,4 +162,53 @@ inline uint32_t fpr_low_word(double d) {
     return uint32_t(b);
 }
 
+// --- Paired singles (Gekko/Broadway) -------------------------------------
+// GQRn: bits 0-2 store type, 8-13 store scale, 16-18 load type, 24-29 load scale.
+// Types: 0 float, 4 u8, 5 u16, 6 s8, 7 s16.
+inline double gqr_scale(uint32_t scale6) {
+    int s = int(scale6 & 0x3F);
+    if (s & 0x20) s -= 64;  // 6-bit signed
+    return std::ldexp(1.0, s);
+}
+
+inline double psq_load_one(Context& c, uint32_t ea, uint32_t type, double scale) {
+    switch (type) {
+    case 4: return double(read8(c, ea)) / scale;
+    case 5: return double(read16(c, ea)) / scale;
+    case 6: return double(int8_t(read8(c, ea))) / scale;
+    case 7: return double(int16_t(read16(c, ea))) / scale;
+    default: return double(read_f32(c, ea));
+    }
+}
+
+inline uint32_t psq_type_size(uint32_t type) { return type == 4 || type == 6 ? 1 : type == 5 || type == 7 ? 2 : 4; }
+
+inline void psq_load(Context& c, uint32_t ea, int d, bool w, uint32_t i) {
+    uint32_t g = c.gqr[i & 7], type = (g >> 16) & 7;
+    double scale = gqr_scale(g >> 24);
+    c.fpr[d] = psq_load_one(c, ea, type, scale);
+    c.ps1[d] = w ? 1.0 : psq_load_one(c, ea + psq_type_size(type), type, scale);
+}
+
+inline double clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+inline void psq_store_one(Context& c, uint32_t ea, double v, uint32_t type, double scale) {
+    switch (type) {
+    case 4: write8(c, ea, uint8_t(clampd(v * scale, 0, 255))); break;
+    case 5: write16(c, ea, uint16_t(clampd(v * scale, 0, 65535))); break;
+    case 6: write8(c, ea, uint8_t(int8_t(clampd(v * scale, -128, 127)))); break;
+    case 7: write16(c, ea, uint16_t(int16_t(clampd(v * scale, -32768, 32767)))); break;
+    default: write_f32(c, ea, float(v)); break;
+    }
+}
+
+inline void psq_store(Context& c, uint32_t ea, int s, bool w, uint32_t i) {
+    uint32_t g = c.gqr[i & 7], type = g & 7;
+    double scale = gqr_scale(g >> 8);
+    psq_store_one(c, ea, c.fpr[s], type, scale);
+    if (!w) psq_store_one(c, ea + psq_type_size(type), c.ps1[s], type, scale);
+}
+
+inline double rnd(double v) { return double(float(v)); }
+
 }  // namespace ppc

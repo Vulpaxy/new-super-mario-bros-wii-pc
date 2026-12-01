@@ -60,6 +60,28 @@ std::vector<Function> discover(const Dol& dol, const std::map<uint32_t, std::str
                 starts.insert(t);
         }
     }
+    // Branches (not calls) that leave the function they sit in are tail calls into
+    // another function: add their targets and repeat until nothing changes.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto it = starts.begin(); it != starts.end(); ++it) {
+            const Section* s = dol.text_section_for(*it);
+            if (!s) continue;
+            uint32_t sec_end = s->address + uint32_t(s->data.size());
+            auto next = std::next(it);
+            uint32_t end = (next != starts.end() && *next < sec_end) ? *next : sec_end;
+            for (uint32_t a = *it; a < end; a += 4) {
+                uint32_t raw, t;
+                if (!dol.text_word(a, raw)) continue;
+                uint32_t op = raw >> 26;
+                bool is_branch = (op == 18 || op == 16) && !(raw & 1);
+                if (is_branch && branch_target(a, raw, t) && (t < *it || t >= end) && !(t & 3) &&
+                    dol.text_section_for(t) && starts.insert(t).second)
+                    changed = true;
+            }
+        }
+    }
+
     std::vector<Function> out;
     for (auto it = starts.begin(); it != starts.end(); ++it) {
         const Section* s = dol.text_section_for(*it);
@@ -134,7 +156,7 @@ int main(int argc, char** argv) {
     }
 
     std::map<std::string, uint64_t> missing;
-    uint64_t total = 0, handled = 0;
+    uint64_t total = 0, handled = 0, padding = 0;
     EmitEnv env;
     env.is_function = [&](uint32_t a) { return func_starts.count(a) > 0; };
 
@@ -165,12 +187,18 @@ int main(int argc, char** argv) {
 
             std::ostringstream body;
             bool uses_dispatch = false;
+            uint32_t last_raw = 0;
             for (uint32_t a = fn.start; a < fn.end; a += 4) {
                 uint32_t raw = 0;
                 dol.text_word(a, raw);
                 char lbl[24];
                 std::snprintf(lbl, sizeof lbl, "L_%08X:\n", a);
                 if (labels.count(a)) body << lbl;
+                if (raw == 0) {  // alignment padding between functions
+                    ++padding;
+                    continue;
+                }
+                last_raw = raw;
                 EmitResult r = emit_instruction(a, raw, env);
                 ++total;
                 if (r.handled) ++handled;
@@ -180,9 +208,15 @@ int main(int argc, char** argv) {
                 std::snprintf(addr, sizeof addr, "%08X", a);
                 body << "    " << r.code << " // " << addr << "\n";
             }
-            // Falling off the end continues into the next function.
-            if (func_starts.count(fn.end)) body << "    " << fn_name(fn.end) << "(ctx); return;\n";
-            else body << "    return;\n";
+            // Falling off the end continues into the next function, unless the last
+            // instruction was an unconditional blr / b / bctr.
+            uint32_t lop = last_raw >> 26;
+            bool ends_flow = last_raw == 0x4E800020 || last_raw == 0x4E800420 || (lop == 18 && !(last_raw & 1)) ||
+                             (lop == 16 && ((last_raw >> 21) & 0x14) == 0x14 && !(last_raw & 1));
+            if (!ends_flow) {
+                if (func_starts.count(fn.end)) body << "    " << fn_name(fn.end) << "(ctx); return;\n";
+                else body << "    return;\n";
+            }
             if (uses_dispatch) {
                 body << "bctr_dispatch_:\n    switch (ctx.ctr) {\n";
                 for (uint32_t t : table_targets)
@@ -194,7 +228,8 @@ int main(int argc, char** argv) {
                 body << "    default: ppc::call_indirect(ctx, ctx.ctr); return;\n    }\n";
             }
 
-            o << "// " << (fn.name.empty() ? "" : fn.name) << "\nvoid " << fn_name(fn.start)
+            if (!fn.name.empty()) o << "// " << fn.name << "\n";
+            o << "void " << fn_name(fn.start)
               << "(ppc::Context& ctx) {\n    auto& r = ctx.gpr;\n    auto& f = ctx.fpr;\n    (void)r; (void)f;\n"
               << body.str() << "}\n\n";
         }
@@ -213,8 +248,8 @@ int main(int argc, char** argv) {
     std::sort(sorted.rbegin(), sorted.rend());
     std::ofstream cov(out / "coverage.txt");
     char line[256];
-    std::snprintf(line, sizeof line, "functions: %zu\ninstructions: %llu\ntranslated: %llu (%.2f%%)\n\nnot yet translated:\n",
-                  funcs.size(), (unsigned long long)total, (unsigned long long)handled,
+    std::snprintf(line, sizeof line, "functions: %zu\ninstructions: %llu (plus %llu padding words)\ntranslated: %llu (%.2f%%)\n\nnot yet translated:\n",
+                  funcs.size(), (unsigned long long)total, (unsigned long long)padding, (unsigned long long)handled,
                   total ? 100.0 * double(handled) / double(total) : 0.0);
     cov << line;
     std::printf("%s", line);

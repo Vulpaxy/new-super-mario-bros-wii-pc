@@ -41,6 +41,11 @@ fadds = lambda ft, fa, fb: (59 << 26) | (ft << 21) | (fa << 16) | (fb << 11) | (
 srawi = lambda ra, rs, sh: x_form(824, rs, ra, sh)
 addze = lambda rt, ra: x_form(202, rt, ra, 0)
 subf = lambda rt, ra, rb: x_form(40, rt, ra, rb)
+psq_l = lambda fd, d, ra, w, i: (56 << 26) | (fd << 21) | (ra << 16) | (w << 15) | (i << 12) | (d & 0xFFF)
+psq_st = lambda fs, d, ra, w, i: (60 << 26) | (fs << 21) | (ra << 16) | (w << 15) | (i << 12) | (d & 0xFFF)
+ps_a = lambda xo, d, a, b, c=0: (4 << 26) | (d << 21) | (a << 16) | (b << 11) | (c << 6) | (xo << 1)
+ps_x = lambda xo, d, a, b: (4 << 26) | (d << 21) | (a << 16) | (b << 11) | (xo << 1)
+mtspr = lambda spr, rs: (31 << 26) | (rs << 21) | ((spr & 31) << 16) | ((spr >> 5) << 11) | (467 << 1)
 BLR, BCTR, MFLR_R0, MTLR_R0, MTCTR_R0 = 0x4E800020, 0x4E800420, 0x7C0802A6, 0x7C0803A6, 0x7C0903A6
 
 
@@ -104,6 +109,17 @@ def build_program():
     # flt(p): *(float*)(p+4) = *(float*)p * 2
     a.label("flt")
     a.emit(lfs(1, 0, 3), fadds(1, 1, 1), stfs(1, 4, 3), BLR)
+    # ps(p): paired singles. p[0..8) = floats (1.5, 2.5), p[8..10) = u8 (4, 8).
+    a.label("ps")
+    a.emit(psq_l(1, 0, 3, 0, 0),             # f1 = (1.5, 2.5)
+           ps_a(21, 2, 1, 1),                # ps_add f2 = (3, 5)
+           ps_x(592, 3, 2, 1),               # ps_merge10 f3 = (f2.ps1, f1.ps0) = (5, 1.5)
+           psq_st(3, 16, 3, 0, 0),           # p[16] = 5, p[20] = 1.5
+           lis(4, 0x0204), mtspr(913, 4),    # GQR1: load u8, scale 2 (divide by 4)
+           psq_l(4, 8, 3, 0, 1),             # f4 = (1, 2)
+           ps_a(12, 5, 4, 0, 2),             # ps_muls0 f5 = f4 * f2.ps0 = (3, 6)
+           psq_st(5, 24, 3, 0, 0),           # p[24] = 3, p[28] = 6
+           0, 0, BLR)                        # padding words must be skipped
     text = a.finish()
     data = b"".join(struct.pack(">I", a.labels[f"case{n}"]) for n in range(3))
     return text, data, a.labels
@@ -169,6 +185,11 @@ int main() {
     for (uint32_t i = 0; i < 4; ++i) { ctx.gpr[3] = i; F_SW(ctx); std::printf("sw%u %d\n", i, int32_t(ctx.gpr[3])); }
     ppc::write_f32(ctx, 0x80150000, 1.5f); ctx.gpr[3] = 0x80150000; F_FLT(ctx);
     std::printf("flt %g\n", ppc::read_f32(ctx, 0x80150004));
+    ppc::write_f32(ctx, 0x80160000, 1.5f); ppc::write_f32(ctx, 0x80160004, 2.5f);
+    ppc::write8(ctx, 0x80160008, 4); ppc::write8(ctx, 0x80160009, 8);
+    ctx.gpr[3] = 0x80160000; F_PS(ctx);
+    std::printf("ps %g %g %g %g\n", ppc::read_f32(ctx, 0x80160010), ppc::read_f32(ctx, 0x80160014),
+                ppc::read_f32(ctx, 0x80160018), ppc::read_f32(ctx, 0x8016001C));
     return 0;
 }
 """
@@ -191,14 +212,14 @@ def main():
             f.write(build_dol(text, data))
         syms = os.path.join(tmp, "symbols.txt")
         with open(syms, "w") as f:
-            for name in ("caller", "bits", "sw", "flt"):
+            for name in ("caller", "bits", "sw", "flt", "ps"):
                 f.write(f"{labels[name]:08X} {name}\n")
         out = os.path.join(tmp, "out")
         r = subprocess.run([recomp, dol, out, "--symbols", syms], capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
-        assert "translated: 43 (100.00%)" in r.stdout, r.stdout
+        assert "translated: 53 (100.00%)" in r.stdout, r.stdout
         harness = os.path.join(out, "harness.cpp")
-        defs = {f"F_{n.upper()}": f"f_{labels[n]:08X}" for n in ("fact", "caller", "bits", "sw", "flt")}
+        defs = {f"F_{n.upper()}": f"f_{labels[n]:08X}" for n in ("fact", "caller", "bits", "sw", "flt", "ps")}
         src = HARNESS
         defs["DOL_PATH"] = '"' + dol.replace("\\", "/") + '"'
         for k, v in defs.items():
@@ -220,6 +241,7 @@ def main():
             f"bits2 {bits_ref(0xFFFFFFF1):08X}",
             "sw0 10", "sw1 20", "sw2 30", "sw3 -1",
             "flt 3",
+            "ps 5 1.5 3 6",
         ]
         got = r.stdout.strip().splitlines()
         assert got == expected, f"\nexpected {expected}\n     got {got}"
