@@ -65,6 +65,20 @@ std::string hexaddr(uint32_t a) {
     return b;
 }
 
+// Conservative: true if the instruction may write GPR r.
+bool writes_gpr(uint32_t raw, uint32_t r) {
+    uint32_t op = raw >> 26, rt = (raw >> 21) & 31, ra = (raw >> 16) & 31;
+    switch (op) {
+    case 7: case 8: case 12: case 13: case 14: case 15: case 32: case 34: case 40: case 42: return rt == r;
+    case 33: case 35: case 41: case 43: return rt == r || ra == r;           // load with update
+    case 37: case 39: case 45: case 49: case 51: case 53: case 55: return ra == r;  // store with update
+    case 46: return r >= rt;                                                 // lmw
+    case 20: case 21: case 23: case 24: case 25: case 26: case 27: case 28: case 29: return ra == r;
+    case 31: return rt == r || ra == r;
+    default: return false;
+    }
+}
+
 std::vector<Function> discover(const Dol& dol, const std::map<uint32_t, std::string>& symbols) {
     std::set<uint32_t> starts;
     starts.insert(dol.entry);
@@ -83,20 +97,52 @@ std::vector<Function> discover(const Dol& dol, const std::map<uint32_t, std::str
             dol.text_word(addr, raw);
             if ((raw >> 26) != 15 || ((raw >> 16) & 31) != 0) continue;  // lis rX, hi
             uint32_t rx = (raw >> 21) & 31, hi = raw << 16;
-            for (uint32_t k = 1; k <= 16; ++k) {
+            // Follow rX forward while it still holds the high half (compilers often
+            // schedule the two halves far apart).
+            for (uint32_t k = 1; k <= 64; ++k) {
                 uint32_t nraw;
                 if (!dol.text_word(addr + 4 * k, nraw)) break;
                 uint32_t op = nraw >> 26, ra = (nraw >> 16) & 31, rt = (nraw >> 21) & 31;
-                uint32_t value = 0;
-                bool found = false;
-                if (op == 14 && ra == rx) value = hi + uint32_t(int32_t(int16_t(nraw & 0xFFFF))), found = true;  // addi
-                else if (op == 24 && rt == rx) value = hi | (nraw & 0xFFFF), found = true;                         // ori (rS=rX)
-                if (found) {
+                if (op == 14 && ra == rx && rt != rx) {  // addi rY,rX,lo (rX keeps its value)
+                    uint32_t value = hi + uint32_t(int32_t(int16_t(nraw & 0xFFFF)));
                     if (!(value & 3) && dol.text_section_for(value)) starts.insert(value);
-                    break;
+                    continue;
                 }
-                // Stop once rX is overwritten by something else.
-                if (((op >= 7 && op <= 15) || op == 32 || op == 34 || op == 40 || op == 42) && rt == rx) break;
+                if ((op == 14 && ra == rx) || (op == 24 && rt == rx)) {  // addi rX,rX,lo / ori rY,rX,lo
+                    uint32_t value = op == 14 ? hi + uint32_t(int32_t(int16_t(nraw & 0xFFFF))) : hi | (nraw & 0xFFFF);
+                    if (!(value & 3) && dol.text_section_for(value)) starts.insert(value);
+                    if (op == 14 || ra == rx) break;
+                    continue;
+                }
+                if (writes_gpr(nraw, rx)) break;
+                // Control flow: stop at unconditional transfers, and at calls if rX is volatile.
+                if (op == 18 && !(nraw & 1)) break;
+                if (op == 19 && (((nraw >> 1) & 0x3FF) == 16 || ((nraw >> 1) & 0x3FF) == 528) && ((nraw >> 21) & 0x14) == 0x14) break;
+                if ((nraw & 1) && (op == 18 || op == 16 || op == 19) && (rx == 0 || (rx >= 3 && rx <= 12))) break;
+            }
+        }
+    }
+    // Code right after an unconditional blr / b / bctr that nothing in the program
+    // branches to is the start of another function (reached through a pointer).
+    {
+        std::set<uint32_t> targets;
+        for (const auto& s : dol.sections) {
+            if (!s.is_text) continue;
+            for (uint32_t off = 0; off + 4 <= s.data.size(); off += 4) {
+                uint32_t addr = s.address + off, raw, t;
+                dol.text_word(addr, raw);
+                if (((raw >> 26) == 18 || (raw >> 26) == 16) && branch_target(addr, raw, t)) targets.insert(t);
+            }
+        }
+        for (const auto& s : dol.sections) {
+            if (!s.is_text) continue;
+            for (uint32_t off = 0; off + 8 <= s.data.size(); off += 4) {
+                uint32_t addr = s.address + off, raw, next;
+                dol.text_word(addr, raw);
+                dol.text_word(addr + 4, next);
+                uint32_t op = raw >> 26;
+                bool ends = raw == 0x4E800020 || raw == 0x4E800420 || (op == 18 && !(raw & 1));
+                if (ends && next != 0 && !targets.count(addr + 4)) starts.insert(addr + 4);
             }
         }
     }

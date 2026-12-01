@@ -204,9 +204,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     fs::path game = pos[0];
-    if (!fs::exists(game / "sys" / "main.dol") && fs::exists(game / "DATA" / "sys" / "main.dol")) game /= "DATA";
     // Save data and system settings: a "nand" folder next to the extracted game by default.
-    fs::path nand = nand_arg.empty() ? fs::absolute(game).parent_path() / "nand" : fs::path(nand_arg);
+    fs::path nand = nand_arg.empty() ? fs::absolute(game).lexically_normal().parent_path() / "nand" : fs::path(nand_arg);
+    if (fs::absolute(game).lexically_normal().filename().empty())  // path ended in a slash
+        nand = fs::absolute(game).lexically_normal().parent_path().parent_path() / "nand";
+    if (!fs::exists(game / "sys" / "main.dol") && fs::exists(game / "DATA" / "sys" / "main.dol")) game /= "DATA";
 
     std::vector<uint8_t> mem1(ppc::kMem1Size), mem2(ppc::kMem2Size);
     ppc::Context ctx;
