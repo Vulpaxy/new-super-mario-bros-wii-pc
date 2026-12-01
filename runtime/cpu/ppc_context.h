@@ -1,0 +1,165 @@
+// CPU state and memory access used by recompiled PowerPC (Broadway) code.
+// Generated code includes this header; keep it small and inline-friendly.
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+namespace ppc {
+
+struct Context {
+    uint32_t gpr[32]{};
+    double fpr[32]{};
+    double ps1[32]{};  // second paired-single slot
+    uint32_t cr = 0;   // 8 fields of 4 bits, field 0 in the top nibble: LT GT EQ SO
+    uint32_t lr = 0, ctr = 0;
+    uint32_t xer_ca = 0, xer_so = 0, xer_ov = 0;
+    uint32_t fpscr = 0;
+    uint32_t msr = 0;
+    uint32_t gqr[8]{};
+    uint8_t* mem1 = nullptr;  // 24 MB at 0x80000000 (cached) / 0xC0000000 (uncached)
+    uint8_t* mem2 = nullptr;  // 64 MB at 0x90000000 / 0xD0000000
+};
+
+constexpr uint32_t kMem1Size = 24u << 20;
+constexpr uint32_t kMem2Size = 64u << 20;
+
+// Hooks the runtime provides.
+void call_indirect(Context& ctx, uint32_t target);           // bctrl / blrl
+void unimplemented(Context& ctx, uint32_t addr, uint32_t raw);  // instruction the recompiler can't translate
+uint8_t* translate_slow(Context& ctx, uint32_t ea);          // MMIO and anything outside MEM1/MEM2
+uint32_t read_spr(Context& ctx, uint32_t spr);               // hardware SPRs (HID, WPAR, ...)
+void write_spr(Context& ctx, uint32_t spr, uint32_t value);
+uint32_t read_timebase(Context& ctx, int upper);
+
+using Function = void (*)(Context&);
+struct FunctionEntry {
+    uint32_t address;
+    Function fn;
+};
+// Sorted table emitted by the recompiler, used by call_indirect.
+extern const FunctionEntry kFunctionTable[];
+extern const uint32_t kFunctionCount;
+
+inline uint8_t* host(Context& ctx, uint32_t ea) {
+    uint32_t off = ea & 0x0FFFFFFF;
+    if ((ea & 0xB0000000) == 0x80000000 && off < kMem1Size) return ctx.mem1 + off;
+    if ((ea & 0xB0000000) == 0x90000000 && off < kMem2Size) return ctx.mem2 + off;
+    return translate_slow(ctx, ea);
+}
+
+inline uint32_t bswap32(uint32_t v) {
+    return (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24);
+}
+inline uint16_t bswap16(uint16_t v) { return static_cast<uint16_t>((v >> 8) | (v << 8)); }
+
+inline uint8_t read8(Context& c, uint32_t ea) { return *host(c, ea); }
+inline uint16_t read16(Context& c, uint32_t ea) {
+    uint16_t v;
+    std::memcpy(&v, host(c, ea), 2);
+    return bswap16(v);
+}
+inline uint32_t read32(Context& c, uint32_t ea) {
+    uint32_t v;
+    std::memcpy(&v, host(c, ea), 4);
+    return bswap32(v);
+}
+inline uint64_t read64(Context& c, uint32_t ea) { return (uint64_t(read32(c, ea)) << 32) | read32(c, ea + 4); }
+inline void write8(Context& c, uint32_t ea, uint8_t v) { *host(c, ea) = v; }
+inline void write16(Context& c, uint32_t ea, uint16_t v) {
+    v = bswap16(v);
+    std::memcpy(host(c, ea), &v, 2);
+}
+inline void write32(Context& c, uint32_t ea, uint32_t v) {
+    v = bswap32(v);
+    std::memcpy(host(c, ea), &v, 4);
+}
+inline void write64(Context& c, uint32_t ea, uint64_t v) {
+    write32(c, ea, uint32_t(v >> 32));
+    write32(c, ea + 4, uint32_t(v));
+}
+
+inline float read_f32(Context& c, uint32_t ea) {
+    uint32_t b = read32(c, ea);
+    float f;
+    std::memcpy(&f, &b, 4);
+    return f;
+}
+inline double read_f64(Context& c, uint32_t ea) {
+    uint64_t b = read64(c, ea);
+    double d;
+    std::memcpy(&d, &b, 8);
+    return d;
+}
+inline void write_f32(Context& c, uint32_t ea, float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    write32(c, ea, b);
+}
+inline void write_f64(Context& c, uint32_t ea, double d) {
+    uint64_t b;
+    std::memcpy(&b, &d, 8);
+    write64(c, ea, b);
+}
+
+// CR helpers. Field n occupies bits (28 - 4n)..(31 - 4n) counting from the LSB.
+inline void set_cr_field(Context& c, int field, uint32_t bits4) {
+    int shift = 28 - 4 * field;
+    c.cr = (c.cr & ~(0xFu << shift)) | ((bits4 & 0xF) << shift);
+}
+inline bool cr_bit(const Context& c, int bit) { return (c.cr >> (31 - bit)) & 1; }
+inline void set_cr_bit(Context& c, int bit, bool v) {
+    uint32_t m = 1u << (31 - bit);
+    c.cr = v ? (c.cr | m) : (c.cr & ~m);
+}
+inline void cmp_signed(Context& c, int field, int32_t a, int32_t b) {
+    set_cr_field(c, field, (a < b ? 8 : a > b ? 4 : 2) | (c.xer_so & 1));
+}
+inline void cmp_unsigned(Context& c, int field, uint32_t a, uint32_t b) {
+    set_cr_field(c, field, (a < b ? 8 : a > b ? 4 : 2) | (c.xer_so & 1));
+}
+inline void record(Context& c, uint32_t result) { cmp_signed(c, 0, int32_t(result), 0); }
+inline void fcmp(Context& c, int field, double a, double b) {
+    uint32_t bits = std::isnan(a) || std::isnan(b) ? 1 : a < b ? 8 : a > b ? 4 : 2;
+    set_cr_field(c, field, bits);
+}
+
+inline uint32_t rotl32(uint32_t v, uint32_t n) {
+    n &= 31;
+    return n ? (v << n) | (v >> (32 - n)) : v;
+}
+// PowerPC mask with bits mb..me set (bit 0 = MSB), wrapping when mb > me.
+inline uint32_t mask(uint32_t mb, uint32_t me) {
+    uint32_t a = 0xFFFFFFFFu >> mb, b = me == 31 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> (me + 1));
+    return mb <= me ? (a & b) : (a | b);
+}
+
+inline uint32_t cntlzw(uint32_t v) {
+    uint32_t n = 0;
+    if (!v) return 32;
+    while (!(v & 0x80000000u)) {
+        v <<= 1;
+        ++n;
+    }
+    return n;
+}
+
+// fctiwz: convert toward zero with saturation; result goes in the low word of the FPR bits.
+inline double fctiwz(double v) {
+    int32_t r;
+    if (std::isnan(v)) r = INT32_MIN;
+    else if (v >= 2147483647.0) r = INT32_MAX;
+    else if (v <= -2147483648.0) r = INT32_MIN;
+    else r = static_cast<int32_t>(v);
+    uint64_t bits = 0xFFF8000000000000ull | uint32_t(r);
+    double d;
+    std::memcpy(&d, &bits, 8);
+    return d;
+}
+inline uint32_t fpr_low_word(double d) {
+    uint64_t b;
+    std::memcpy(&b, &d, 8);
+    return uint32_t(b);
+}
+
+}  // namespace ppc

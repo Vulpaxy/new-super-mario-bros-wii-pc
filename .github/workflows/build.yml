@@ -25,4 +25,6 @@ jobs:
         if: matrix.os == 'windows-latest'
         with:
           name: nsmbw-extract-windows
-          path: build/tools/extract/Release/nsmbw-extract.exe
+          path: |
+            build/tools/extract/Release/nsmbw-extract.exe
+            build/recompiler/Release/nsmbw-recomp.exe
