@@ -287,6 +287,33 @@ bool wpad_get_info(Context& c) {
     return wpad_get_info_async(c);
 }
 
+// s32 WPADControlSpeaker(s32 chan, u32 command, WPADCallback cb): off 0, on 1,
+// mute 2, unmute 3, play 4. The sound library turns the remote's speaker on when
+// a player joins and retries until it hears back. Accepted (the sound is not
+// played), with the callback at the next controller read.
+bool g_speaker_on[4] = {};
+bool wpad_control_speaker(Context& c) {
+    const int32_t chan = int32_t(c.gpr[3]);
+    const uint32_t cmd = c.gpr[4], cb = c.gpr[5];
+    if (chan < 0 || chan > 3 || !input::connected(chan)) {
+        c.gpr[3] = uint32_t(kWpadErrNoController);
+        return true;
+    }
+    if (cmd == 0) g_speaker_on[chan] = false;
+    else if (cmd == 1) g_speaker_on[chan] = true;
+    static bool logged = false;
+    if (!logged) logged = true, std::fprintf(stderr, "[input] remote %d speaker command %u (callback %08X)\n", chan, cmd, cb);
+    if (cb) g_pending.push_back({cb, uint32_t(chan), kWpadErrNone});
+    c.gpr[3] = uint32_t(kWpadErrNone);
+    return true;
+}
+// BOOL WPADIsSpeakerEnabled(s32 chan)
+bool wpad_is_speaker_enabled(Context& c) {
+    const int32_t chan = int32_t(c.gpr[3]);
+    c.gpr[3] = chan >= 0 && chan <= 3 && g_speaker_on[chan] ? 1u : 0u;
+    return true;
+}
+
 // Cache maintenance has no meaning on PC.
 bool no_op(Context&) { return true; }
 
@@ -306,6 +333,8 @@ const std::unordered_map<std::string, Handler>& handlers_by_name() {
         {"WPADSetConnectCallback", wpad_set_connect_callback},
         {"WPADGetInfoAsync", wpad_get_info_async},
         {"WPADGetInfo", wpad_get_info},
+        {"WPADControlSpeaker", wpad_control_speaker},
+        {"WPADIsSpeakerEnabled", wpad_is_speaker_enabled},
         {"OSSaveContext", hle_os_save_context},
         {"OSLoadContext", hle_os_load_context},
     };
