@@ -68,7 +68,7 @@ private:
     bool to_screen(const Vtx& v, Sv& out) const;
     void raster(const Sv& a, const Sv& b, const Sv& c, bool may_cull);
     void flush();  // fill the triangles collected so far
-    void fill(const void* tri, int parts, int part, uint64_t& pixels);
+    void fill(const void* tri, int row0, int row1, uint64_t& pixels);
     void prepare();  // per-draw state decoded from registers
     bool shade(const DrawState& s, int x, int y, float z, const float* attr);  // true if the pixel was written
     const Texture* texture(int map);

@@ -693,13 +693,23 @@ void Gpu::flush() {
     const int n = s.pool->size();
     if (n <= 1 || area < 4096) {
         uint64_t px = 0;
-        for (const Tri& t : s.tris) fill(&t, 1, 0, px);
+        for (const Tri& t : s.tris) fill(&t, 0, kEfbHeight - 1, px);
         stats_.pixels += px;
     } else {
+        // Bands of rows are handed out one at a time, so fast and slow cores (or a
+        // busy one) each take as many as they can; within a band triangles keep
+        // their order.
+        constexpr int kBand = 16;
+        const int bands = (kEfbHeight + kBand - 1) / kBand;
+        std::atomic<int> next{0};
         std::atomic<uint64_t> total{0};
-        const std::function<void(int)> job = [&](int i) {
+        const std::function<void(int)> job = [&](int) {
             uint64_t px = 0;
-            for (const Tri& t : s.tris) fill(&t, n, i, px);
+            for (int b; (b = next++) < bands;) {
+                const int y0 = b * kBand, y1 = y0 + kBand - 1;
+                for (const Tri& t : s.tris)
+                    if (t.y1 >= y0 && t.y0 <= y1) fill(&t, y0, y1, px);
+            }
             total += px;
         };
         s.pool->run(job);
@@ -709,9 +719,9 @@ void Gpu::flush() {
     s.batch.clear(), s.cur = nullptr;
 }
 
-// Fills the rows of one triangle that belong to worker `part` of `parts`: for each
-// row, the exact span of covered pixels, then values stepped along it.
-void Gpu::fill(const void* tri, int parts, int part, uint64_t& pixels) {
+// Fills the rows of one triangle between `row0` and `row1`: for each row, the exact
+// span of covered pixels, then values stepped along it.
+void Gpu::fill(const void* tri, int row0, int row1, uint64_t& pixels) {
     const Tri& t = *static_cast<const Tri*>(tri);
     const Sv &p0 = t.p[0], &p1 = t.p[1], &p2 = t.p[2];
     const DrawState& ds = *t.ds;
@@ -721,8 +731,7 @@ void Gpu::fill(const void* tri, int parts, int part, uint64_t& pixels) {
     };
     const int64_t step[3] = {-(p2.y - p1.y) * 16, -(p0.y - p2.y) * 16, -(p1.y - p0.y) * 16};
     float val[kAttrs + 2], attr[kAttrs];
-    for (int y = t.y0; y <= t.y1; ++y) {
-        if (parts > 1 && ((y >> 3) % parts) != part) continue;
+    for (int y = std::max(t.y0, row0); y <= std::min(t.y1, row1); ++y) {
         const int64_t py = int64_t(y) * 16 + 8, px = int64_t(t.x0) * 16 + 8;
         int64_t w[3] = {edge(p1, p2, px, py), edge(p2, p0, px, py), edge(p0, p1, px, py)};
         int64_t kmin = 0, kmax = t.x1 - t.x0;
