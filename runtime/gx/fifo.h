@@ -33,6 +33,7 @@ private:
     size_t command(const uint8_t* data, size_t len, int depth);
     void run(const uint8_t* data, size_t len, int depth);  // a whole display list
     uint32_t vertex_size(int vat) const;
+    size_t lost_sync(uint8_t op);
 
     std::vector<uint8_t> pending_;
     uint32_t cp_[256]{};

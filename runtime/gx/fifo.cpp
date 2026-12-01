@@ -57,6 +57,7 @@ size_t Fifo::command(const uint8_t* d, size_t len, int depth) {
     case 0x10: {  // XF load: (count-1) << 16 | address, then count words
         if (len < 5) return 0;
         uint32_t n = (be32(d + 1) >> 16) + 1;
+        if (n > 0x1000) return lost_sync(op);
         if (len < 5 + 4 * size_t(n)) return 0;
         ++stats_.xf;
         return 5 + 4 * size_t(n);
@@ -84,15 +85,21 @@ size_t Fifo::command(const uint8_t* d, size_t len, int depth) {
             if (len < 3) return 0;
             uint32_t count = uint32_t(d[1]) << 8 | d[2];
             size_t total = 3 + size_t(count) * vertex_size(op & 7);
+            if (total > 0x10000) return lost_sync(op);
             if (len < total) return 0;
             ++stats_.draws;
             stats_.vertices += count;
             return total;
         }
-        // Unknown byte: skip it and log the first few, so a bad parse shows up.
-        if (++stats_.unknown <= 16) std::fprintf(stderr, "[gx] unknown command byte %02X\n", op);
-        return 1;
+        return lost_sync(op);
     }
+}
+
+// An unknown byte, or a command too big to be real: the parse has gone wrong. Skip
+// one byte (so a bad command can't stall the stream) and log the first few.
+size_t Fifo::lost_sync(uint8_t op) {
+    if (++stats_.unknown <= 16) std::fprintf(stderr, "[gx] lost sync at command byte %02X\n", op);
+    return 1;
 }
 
 void Fifo::run(const uint8_t* data, size_t len, int depth) {
@@ -118,8 +125,8 @@ void Fifo::write(uint32_t value, int size) {
 
 std::string Fifo::summary() const {
     char b[256];
-    std::snprintf(b, sizeof b, "gx: %llu bytes, %llu draws (%llu vertices), %llu BP, %llu CP, %llu XF, %llu display lists, %llu unknown",
-                  (unsigned long long)stats_.bytes, (unsigned long long)stats_.draws, (unsigned long long)stats_.vertices,
+    std::snprintf(b, sizeof b, "gx: %llu bytes (%zu waiting), %llu draws (%llu vertices), %llu BP, %llu CP, %llu XF, %llu display lists, %llu lost sync",
+                  (unsigned long long)stats_.bytes, pending_.size(), (unsigned long long)stats_.draws, (unsigned long long)stats_.vertices,
                   (unsigned long long)stats_.bp, (unsigned long long)stats_.cp, (unsigned long long)stats_.xf,
                   (unsigned long long)stats_.display_lists, (unsigned long long)stats_.unknown);
     return b;

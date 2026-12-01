@@ -161,6 +161,9 @@ int main(int argc, char** argv) {
     hw::set_memory(ctx.mem1, ctx.mem2);
     ppc::write32(ctx, 0xCC003004, 0x400);
     ppc::write16(ctx, 0xCC00100A, 0x0002);  // finish interrupt enabled
+    // CPU and GPU FIFO: the same 64 KB at 0x00400000, linked.
+    ppc::write32(ctx, 0xCC00300C, 0x00400000), ppc::write32(ctx, 0xCC003010, 0x0040FFFC), ppc::write32(ctx, 0xCC003014, 0x00400000);
+    ppc::write16(ctx, 0xCC000020, 0x0000), ppc::write16(ctx, 0xCC000022, 0x0040), ppc::write16(ctx, 0xCC000002, 0x0011);
     auto gp8 = [&](uint8_t v) { ppc::write8(ctx, 0xCC008000, v); };
     auto gp32 = [&](uint32_t v) { ppc::write32(ctx, 0xCC008000, v); };
     gp8(0x08), gp8(0x50), gp32(0x00000200);  // VCD: position direct
@@ -173,6 +176,13 @@ int main(int argc, char** argv) {
     ppc::write16(ctx, 0xCC00100A, 0x000A);          // acknowledge, keep enabled
     CHECK(hw::pending_interrupts() == 0);
     CHECK(hw::summary().find("1 draws (3 vertices)") != std::string::npos);
+    CHECK(ppc::read32(ctx, 0xCC003014) == 0x00400000 + 6 + 6 + 3 + 36 + 5 + 0);  // write pointer advanced
+    CHECK(ppc::read8(ctx, 0x80400000) == 0x08);                              // bytes landed in memory
+    // Recording a display list: CPU FIFO elsewhere, unlinked; PE_DONE is not seen.
+    ppc::write32(ctx, 0xCC00300C, 0x00500000), ppc::write32(ctx, 0xCC003010, 0x00500FFC), ppc::write32(ctx, 0xCC003014, 0x00500000);
+    ppc::write16(ctx, 0xCC000002, 0x0001);
+    gp8(0x61), gp32(0x45000002);
+    CHECK(hw::pending_interrupts() == 0 && ppc::read32(ctx, 0xCC003014) == 0x00500005);
     ppc::write32(ctx, 0xCC003004, 0);
     std::printf("interrupts ok\n");
 

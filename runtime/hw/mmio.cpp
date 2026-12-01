@@ -224,6 +224,34 @@ halves:
     return true;
 }
 
+// The gather pipe writes into the CPU FIFO in memory (PI base/end/write pointer at
+// 0x0C00300C/10/14, wrapping in 32-byte bursts). The GPU only sees those bytes when
+// its FIFO is the same buffer and linked (CP control bit 4); while the game records
+// a display list the CPU FIFO points at the list's buffer and nothing is parsed.
+void gather_pipe_write(uint32_t v, int size) {
+    uint32_t wp = get_word(0x0C003014), wrap = wp & 0x04000000u, at = wp & 0x03FFFFFFu;
+    uint32_t base = get_word(0x0C00300C) & 0x03FFFFE0u, end = get_word(0x0C003010) & 0x03FFFFE0u;
+    for (int i = size - 1; i >= 0; --i) {
+        uint8_t b = uint8_t(v >> (8 * i));
+        if (at < (24u << 20)) {
+            if (g_mem1) g_mem1[at] = b;
+        } else if (at >= 0x10000000u && at < 0x14000000u) {
+            if (g_mem2) g_mem2[at - 0x10000000u] = b;
+        }
+        ++at;
+        if ((at & 31) == 0 && end > base && at >= end) at = base, wrap ^= 0x04000000u;
+    }
+    set_word(0x0C003014, at | wrap);
+    uint32_t cp_base = uint32_t(read16_raw(0x0C000022)) << 16 | read16_raw(0x0C000020);
+    bool linked = (read16_raw(0x0C000002) & 0x10) && (cp_base & 0x03FFFFE0u) == base;
+    if (linked) {
+        g_fifo.write(v, size);
+        // The GPU keeps up: read and write pointers meet, nothing is outstanding.
+        for (uint32_t r : {0x0C000034u, 0x0C000038u}) write16_raw(r, uint16_t(at)), write16_raw(r + 2, uint16_t(at >> 16));
+        write16_raw(0x0C000030, 0), write16_raw(0x0C000032, 0);
+    }
+}
+
 void on_bp(uint32_t cmd) {
     uint32_t reg = cmd >> 24, value = cmd & 0xFFFFFF;
     uint16_t pe = read16_raw(kPeIrq);
@@ -235,7 +263,7 @@ void on_bp(uint32_t cmd) {
 
 void special_write(uint32_t a, int size, uint32_t v) {
     if ((a & ~0xFFFu) == 0x0C008000) {  // gather pipe: any write is the next bytes of the stream
-        g_fifo.write(v, size);
+        gather_pipe_write(v, size);
         return;
     }
     if ((a & ~1u) == kPeIrq && size == 2) {  // enable bits stored; status bits are write-1-to-clear
