@@ -1,6 +1,7 @@
 // High-level replacements for game/SDK functions listed in runtime/hle/*.txt.
 // The recompiler puts `if (ppc::hle_dispatch(ctx, addr)) return;` at the top of
 // each listed function; handlers here run instead of the recompiled body.
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <vector>
@@ -8,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "input.h"
 #include "ppc_context.h"
 #include "rel.h"
 
@@ -137,6 +139,115 @@ bool os_unlink(Context& c) {
     return true;
 }
 
+// --- Controllers. The game reads Wii Remotes through KPAD; these report one remote
+// on channel 0, driven by the keyboard and gamepads (runtime/input), and no others.
+
+constexpr int32_t kWpadErrNone = 0, kWpadErrNoController = -1;
+constexpr uint32_t kKpadStatusSize = 0xB0;  // this game's KPAD (from the size of its read buffer)
+
+struct RemoteMemory {
+    uint32_t last_buttons = 0;
+    int shake_frames = 0;  // frames left of the current shake
+    bool was_shaking = false;
+};
+RemoteMemory g_remote[4];
+uint32_t g_connect_callback[4] = {};
+bool g_connect_sent[4] = {};
+
+// Calls a guest function, keeping the registers our caller expects us to keep.
+void call_guest(Context& c, uint32_t fn, uint32_t a0, uint32_t a1) {
+    uint32_t saved[13];
+    std::memcpy(saved, c.gpr, sizeof saved);
+    const uint32_t lr = c.lr, ctr = c.ctr;
+    c.gpr[3] = a0, c.gpr[4] = a1;
+    c.lr = 0;
+    call_indirect(c, fn);
+    std::memcpy(c.gpr, saved, sizeof saved);
+    c.lr = lr, c.ctr = ctr;
+}
+
+// Tell the game the remote on channel 0 is connected, once it is listening.
+void announce_connection(Context& c) {
+    if (g_connect_callback[0] && !g_connect_sent[0]) {
+        g_connect_sent[0] = true;
+        std::fprintf(stderr, "[input] remote 0 connected (callback %08X)\n", g_connect_callback[0]);
+        call_guest(c, g_connect_callback[0], 0, uint32_t(kWpadErrNone));
+    }
+}
+
+// One KPADStatus sample: buttons with their edges, gravity at rest (a shake swings
+// the acceleration hard for a few frames), no pointer, plain remote.
+void write_kpad_status(Context& c, int chan, uint32_t buf) {
+    const input::Remote r = input::poll(chan);
+    RemoteMemory& m = g_remote[chan];
+    for (uint32_t i = 0; i < kKpadStatusSize; i += 4) write32(c, buf + i, 0);
+    write32(c, buf + 0x00, r.buttons);
+    write32(c, buf + 0x04, r.buttons & ~m.last_buttons);
+    write32(c, buf + 0x08, m.last_buttons & ~r.buttons);
+    m.last_buttons = r.buttons;
+    if (r.shaking && !m.was_shaking) m.shake_frames = 8;
+    m.was_shaking = r.shaking;
+    float ax = 0.0f, ay = -1.0f, az = 0.0f;  // guess: resting remote reads 1 g along -y
+    if (m.shake_frames > 0) {
+        const float swing = (m.shake_frames & 1) ? 3.0f : -3.0f;
+        ax += swing, ay += swing;
+        --m.shake_frames;
+    }
+    write_f32(c, buf + 0x0C, ax), write_f32(c, buf + 0x10, ay), write_f32(c, buf + 0x14, az);
+    write_f32(c, buf + 0x18, std::sqrt(ax * ax + ay * ay + az * az));  // acc_value
+    write_f32(c, buf + 0x48, 1.0f);                                    // dist: a typical distance
+    write_f32(c, buf + 0x54, 0.0f), write_f32(c, buf + 0x58, -1.0f);    // acc_vertical
+    write8(c, buf + 0x5C, 0);  // dev_type: plain Wii Remote
+    write8(c, buf + 0x5D, 0);  // wpad_err: none
+    write8(c, buf + 0x5E, 0);  // dpd_valid_fg: pointer not seen
+    write8(c, buf + 0x5F, 3);  // data_format: buttons, motion, pointer (guess)
+}
+
+int32_t kpad_read_common(Context& c, uint32_t err_ptr) {
+    const int32_t chan = int32_t(c.gpr[3]);
+    const uint32_t buf = c.gpr[4], len = c.gpr[5];
+    if (chan < 0 || chan > 3 || !input::connected(chan)) {
+        if (err_ptr) write32(c, err_ptr, uint32_t(kWpadErrNoController));
+        return 0;
+    }
+    announce_connection(c);
+    if (err_ptr) write32(c, err_ptr, uint32_t(kWpadErrNone));
+    if (!len || !buf) return 0;
+    write_kpad_status(c, chan, buf);
+    return 1;
+}
+
+// s32 KPADRead(s32 chan, KPADStatus* buf, u32 length)
+bool kpad_read(Context& c) {
+    c.gpr[3] = uint32_t(kpad_read_common(c, 0));
+    return true;
+}
+// s32 KPADReadEx(s32 chan, KPADStatus* buf, u32 length, s32* result)
+bool kpad_read_ex(Context& c) {
+    c.gpr[3] = uint32_t(kpad_read_common(c, c.gpr[6]));
+    return true;
+}
+// s32 WPADProbe(s32 chan, u32* type)
+bool wpad_probe(Context& c) {
+    const int32_t chan = int32_t(c.gpr[3]);
+    const bool on = chan >= 0 && chan <= 3 && input::connected(chan);
+    if (c.gpr[4]) write32(c, c.gpr[4], on ? 0u : 253u);  // WPAD_DEV_CORE, or WPAD_DEV_NOT_FOUND
+    c.gpr[3] = uint32_t(on ? kWpadErrNone : kWpadErrNoController);
+    return true;
+}
+// WPADConnectCallback WPADSetConnectCallback(s32 chan, WPADConnectCallback cb)
+bool wpad_set_connect_callback(Context& c) {
+    const int32_t chan = int32_t(c.gpr[3]);
+    uint32_t old = 0;
+    if (chan >= 0 && chan <= 3) {
+        old = g_connect_callback[chan];
+        g_connect_callback[chan] = c.gpr[4];
+        if (c.gpr[4] != old) g_connect_sent[chan] = false;  // a new listener hears about it again
+    }
+    c.gpr[3] = old;
+    return true;
+}
+
 // Cache maintenance has no meaning on PC.
 bool no_op(Context&) { return true; }
 
@@ -150,6 +261,10 @@ const std::unordered_map<std::string, Handler>& handlers_by_name() {
         {"OSLink", os_link},
         {"OSLinkFixed", os_link},
         {"OSUnlink", os_unlink},
+        {"KPADRead", kpad_read},
+        {"KPADReadEx", kpad_read_ex},
+        {"WPADProbe", wpad_probe},
+        {"WPADSetConnectCallback", wpad_set_connect_callback},
         {"OSSaveContext", hle_os_save_context},
         {"OSLoadContext", hle_os_load_context},
     };

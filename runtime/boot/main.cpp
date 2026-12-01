@@ -1,8 +1,10 @@
 // nsmbw: boots the recompiled game.
 //
-//   nsmbw <extracted game folder> [--nand <folder>] [--no-window] [--watchdog <seconds>]
+//   nsmbw <extracted game folder> [--nand <folder>] [--controls <file>] [--no-window] [--watchdog <seconds>]
 //
 // --nand: folder standing in for the console's internal storage (saves, settings).
+// --controls: which keys and gamepad buttons do what (default: controls.ini next to
+// the game folder, written with the defaults if it does not exist).
 //
 // --watchdog N: after N seconds, print the most recently entered functions, the
 // most-called functions and the most-polled hardware registers, then exit.
@@ -13,6 +15,7 @@
 // (unknown indirect call, untranslated instruction, hardware access) so the
 // runtime can be filled in step by step.
 #include <algorithm>
+#include <fstream>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -35,6 +38,7 @@
 #include "disc_files.h"
 #include "dol_loader.h"
 #include "ios.h"
+#include "input.h"
 #include "mmio.h"
 #include "window.h"
 #include "ppc_context.h"
@@ -240,16 +244,17 @@ int main(int argc, char** argv) {
     std::vector<std::string> pos;
     int watchdog = 0;
     bool no_window = false;
-    std::string nand_arg;
+    std::string nand_arg, controls_arg;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--watchdog" && i + 1 < argc) watchdog = std::atoi(argv[++i]);
         else if (a == "--nand" && i + 1 < argc) nand_arg = argv[++i];
+        else if (a == "--controls" && i + 1 < argc) controls_arg = argv[++i];
         else if (a == "--no-window") no_window = true;
         else pos.push_back(a);
     }
     if (pos.size() != 1) {
-        std::fprintf(stderr, "usage: nsmbw <extracted game folder> [--nand <folder>] [--no-window] [--watchdog <seconds>]\n");
+        std::fprintf(stderr, "usage: nsmbw <extracted game folder> [--nand <folder>] [--controls <file>] [--no-window] [--watchdog <seconds>]\n");
         return 2;
     }
     fs::path game = pos[0];
@@ -258,6 +263,17 @@ int main(int argc, char** argv) {
     if (fs::absolute(game).lexically_normal().filename().empty())  // path ended in a slash
         nand = fs::absolute(game).lexically_normal().parent_path().parent_path() / "nand";
     if (!fs::exists(game / "sys" / "main.dol") && fs::exists(game / "DATA" / "sys" / "main.dol")) game /= "DATA";
+    // Controls: keyboard and gamepad in place of a Wii Remote.
+    {
+        fs::path controls = controls_arg.empty() ? nand.parent_path() / "controls.ini" : fs::path(controls_arg);
+        if (!fs::exists(controls)) {
+            std::ofstream(controls) << input::to_text();
+            std::fprintf(stderr, "[input] wrote default controls to %s\n", controls.string().c_str());
+        }
+        std::string problems = input::load(controls.string());
+        if (!problems.empty()) std::fprintf(stderr, "[input] %s: %s", controls.string().c_str(), problems.c_str());
+        if (const char* auto_press = std::getenv("NSMBW_AUTOPRESS")) input::set_autopress(auto_press);
+    }
 
     std::vector<uint8_t> mem1(ppc::kMem1Size), mem2(ppc::kMem2Size);
     ppc::Context ctx;

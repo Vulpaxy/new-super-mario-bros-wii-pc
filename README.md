@@ -51,6 +51,19 @@ What the runtime provides so far:
 - **A software renderer** (`runtime/gx/gpu.cpp`). Draw commands are transformed (matrices, projection, lighting, texture-coordinate generation), clipped and rasterised into a 640x528 frame buffer with depth. Pixels go through the game's texture lookups (all GX texture formats, palettes), colour combiner (TEV), alpha test, depth test and blending. Copies out of it write the YUV frame buffer the window shows, or textures in the game's own formats. Not done yet: mipmaps, indirect textures, fog, and speed (it runs on one CPU thread).
   - `NSMBW_DUMP_FRAMES=<folder>` saves every 120th frame as a BMP there (the pictures stay on your PC).
   - `NSMBW_CULL=flip` or `off` changes which triangle faces are hidden, in case shapes are missing.
+- **Controls.** Keyboard and gamepads (XInput) stand in for a Wii Remote held sideways. The game's KPAD/WPAD calls are replaced so it sees one remote on channel 0. The mapping is read from `controls.ini` next to the game folder (written with the defaults on first run; `--controls <file>` for another). Defaults:
+
+  | Action | Keyboard | Gamepad |
+  |---|---|---|
+  | Move | Arrow keys | D-pad, left stick |
+  | Jump (2) | Space, Z | A |
+  | Run / fire (1) | X, Shift | X, B |
+  | Shake (spin) | Ctrl, S | Y, RT |
+  | A (menus, "press A") | Enter | RB |
+  | B | C | LB |
+  | Pause (+) | P | Start |
+  | − | M | Back |
+  | Home | H | |
 - **Threads.** Each game thread runs on its own host fiber. The SDK's `OSSaveContext`/`OSLoadContext` are found automatically by the recompiler and replaced.
 
 ## Status

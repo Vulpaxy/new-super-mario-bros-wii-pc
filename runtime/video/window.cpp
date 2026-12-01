@@ -1,5 +1,7 @@
 #include "window.h"
 
+#include "input.h"
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -93,7 +95,16 @@ LRESULT CALLBACK window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_closed = true;
         return 0;
     case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
         if (wp == VK_ESCAPE) g_closed = true;
+        input::key(int(wp), true);
+        return 0;
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+        input::key(int(wp), false);
+        return 0;
+    case WM_KILLFOCUS:
+        input::release_all_keys();
         return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {

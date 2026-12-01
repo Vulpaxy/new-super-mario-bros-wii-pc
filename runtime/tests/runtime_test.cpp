@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "input.h"
 #include "ios.h"
 #include "rel.h"
 #include "window.h"
@@ -281,6 +282,29 @@ int main(int argc, char** argv) {
     CHECK(hw::summary().find("4 frame copies") != std::string::npos);
     ppc::write32(ctx, 0xCC003004, 0);
     std::printf("interrupts ok\n");
+
+    // --- Controls: defaults, a controls file, and a scripted press.
+    {
+        CHECK(input::connected(0) && !input::connected(1));
+        input::key(0x25, true);  // Left arrow: the remote's "up" when held sideways
+        CHECK(input::poll(0).buttons == input::kWpadUp);
+        input::key(0x25, false);
+        input::key(0xA0, true);  // left Shift: run (the remote's 1)
+        CHECK(input::poll(0).buttons == input::kWpadOne);
+        input::release_all_keys();
+        CHECK(input::poll(0).buttons == 0);
+        const fs::path ini = fs::path(argc > 1 ? argv[1] : ".") / "runtime_test_controls.ini";
+        { std::ofstream(ini) << "key.Jump = K\npad.Shake = Y, RT\nkey.Bogus = Q\nkey.Run = NoSuchKey\n"; }
+        const std::string problems = input::load(ini.string());
+        CHECK(problems.find("Bogus") != std::string::npos && problems.find("NoSuchKey") != std::string::npos);
+        input::key('K', true);
+        CHECK(input::poll(0).buttons == input::kWpadTwo);
+        input::key('K', false);
+        CHECK(input::to_text().find("key.Jump = K") != std::string::npos);
+        input::set_autopress("A@0");
+        CHECK(input::poll(0).buttons == input::kWpadA);
+        std::printf("input ok\n");
+    }
 
     // --- IOS: open /dev/di and read a file back through the IPC registers.
     fs::path game = fs::path(argc > 1 ? argv[1] : ".") / "runtime_test_game";
