@@ -22,6 +22,8 @@ namespace gx {
 
 struct GpuStats {
     uint64_t triangles = 0, culled = 0, pixels = 0, xfb_copies = 0, texture_copies = 0, textures_decoded = 0;
+    uint64_t draws = 0, clipped = 0, offscreen = 0, z_rejected = 0, alpha_rejected = 0;
+    uint64_t indirect_draws = 0, fog_draws = 0, unknown_textures = 0;  // features not drawn yet
 };
 
 struct Rgba {
@@ -68,9 +70,9 @@ private:
     bool to_screen(const Vtx& v, Sv& out) const;
     void raster(const Sv& a, const Sv& b, const Sv& c, bool may_cull);
     void flush();  // fill the triangles collected so far
-    void fill(const void* tri, int row0, int row1, uint64_t& pixels);
+    void fill(const void* tri, int row0, int row1, uint64_t* counts);  // written, failed depth, failed alpha
     void prepare();  // per-draw state decoded from registers
-    bool shade(const DrawState& s, int x, int y, float z, const float* attr);  // true if the pixel was written
+    int shade(const DrawState& s, int x, int y, float z, const float* attr);  // 0 written, 1 failed depth, 2 failed alpha
     std::shared_ptr<const Texture> texture(int map);
     void efb_copy(uint32_t trigger);
     void copy_to_texture(uint32_t trigger, int x0, int y0, int w, int h);

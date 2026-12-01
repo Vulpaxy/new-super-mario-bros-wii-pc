@@ -593,7 +593,10 @@ void Gpu::triangle(const Vtx& a, const Vtx& b, const Vtx& c) {
         }
         cur ^= 1;
         n = m;
-        if (n < 3) return;
+        if (n < 3) {
+            ++stats_.clipped;
+            return;
+        }
     }
     Sv sv[12];
     for (int i = 0; i < n; ++i)
@@ -672,7 +675,10 @@ void Gpu::raster(const Sv& a, const Sv& b0, const Sv& c0, bool may_cull) {
     t.x0 = int(std::max<int64_t>(s.sx0, (minx - 8 + 15) >> 4)), t.x1 = int(std::min<int64_t>(s.sx1, (maxx - 8) >> 4));
     t.y0 = int(std::max<int64_t>(s.sy0, (miny - 8 + 15) >> 4)), t.y1 = int(std::min<int64_t>(s.sy1, (maxy - 8) >> 4));
     ++stats_.triangles;
-    if (t.x0 > t.x1 || t.y0 > t.y1) return;
+    if (t.x0 > t.x1 || t.y0 > t.y1) {
+        ++stats_.offscreen;
+        return;
+    }
     auto owns = [](const Sv& p, const Sv& q) {
         int64_t dx = q.x - p.x, dy = q.y - p.y;
         return dy > 0 || (dy == 0 && dx < 0);
@@ -706,10 +712,9 @@ void Gpu::flush() {
     for (const Tri& t : s.tris) area += uint64_t(t.x1 - t.x0 + 1) * uint64_t(t.y1 - t.y0 + 1);
     if (!s.pool) s.pool.reset(new Pool(render_threads()));
     const int n = s.pool->size();
+    uint64_t counts[3] = {};  // written, failed depth, failed alpha
     if (n <= 1 || area < 4096) {
-        uint64_t px = 0;
-        for (const Tri& t : s.tris) fill(&t, 0, kEfbHeight - 1, px);
-        stats_.pixels += px;
+        for (const Tri& t : s.tris) fill(&t, 0, kEfbHeight - 1, counts);
     } else {
         // Bands of rows are handed out one at a time, so fast and slow cores (or a
         // busy one) each take as many as they can; within a band triangles keep
@@ -717,26 +722,27 @@ void Gpu::flush() {
         constexpr int kBand = 16;
         const int bands = (kEfbHeight + kBand - 1) / kBand;
         std::atomic<int> next{0};
-        std::atomic<uint64_t> total{0};
+        std::atomic<uint64_t> total[3] = {{0}, {0}, {0}};
         const std::function<void(int)> job = [&](int) {
-            uint64_t px = 0;
+            uint64_t local[3] = {};
             for (int b; (b = next++) < bands;) {
                 const int y0 = b * kBand, y1 = y0 + kBand - 1;
                 for (const Tri& t : s.tris)
-                    if (t.y1 >= y0 && t.y0 <= y1) fill(&t, y0, y1, px);
+                    if (t.y1 >= y0 && t.y0 <= y1) fill(&t, y0, y1, local);
             }
-            total += px;
+            for (int i = 0; i < 3; ++i) total[i] += local[i];
         };
         s.pool->run(job);
-        stats_.pixels += total.load();
+        for (int i = 0; i < 3; ++i) counts[i] = total[i].load();
     }
+    stats_.pixels += counts[0], stats_.z_rejected += counts[1], stats_.alpha_rejected += counts[2];
     s.tris.clear();
     s.batch.clear(), s.cur = nullptr;
 }
 
 // Fills the rows of one triangle between `row0` and `row1`: for each row, the exact
 // span of covered pixels, then values stepped along it.
-void Gpu::fill(const void* tri, int row0, int row1, uint64_t& pixels) {
+void Gpu::fill(const void* tri, int row0, int row1, uint64_t* counts) {
     const Tri& t = *static_cast<const Tri*>(tri);
     const Sv &p0 = t.p[0], &p1 = t.p[1], &p2 = t.p[2];
     const DrawState& ds = *t.ds;
@@ -775,7 +781,7 @@ void Gpu::fill(const void* tri, int row0, int row1, uint64_t& pixels) {
             for (int64_t k = kmin; k <= kmax; ++k) {
                 const float rw = v[1] != 0 ? 1.0f / v[1] : 0.0f;
                 for (int j = 0; j < N - 2; ++j) attr[j] = v[2 + j] * rw;
-                if (shade(ds, t.x0 + int(k), y, v[0], attr)) ++pixels;
+                ++counts[shade(ds, t.x0 + int(k), y, v[0], attr)];
                 for (int j = 0; j < N; ++j) v[j] += dx[j];
             }
         };
@@ -795,6 +801,14 @@ void Gpu::prepare() {
     st.cur = &s;
     const uint32_t gen = bp_[0x00];
     s.nstages = int(bits(gen, 10, 4)) + 1;
+    ++stats_.draws;
+    if (bits(gen, 16, 3)) ++stats_.indirect_draws;  // indirect texture stages: not drawn yet
+    {
+        bool ind = false;
+        for (int i = 0; i < s.nstages; ++i) ind |= (bp_[0x10 + i] & 0x1FFFFF) != 0;
+        if (ind) ++stats_.indirect_draws;
+    }
+    if (bits(bp_[0xF1], 21, 3)) ++stats_.fog_draws;  // fog: not applied yet
     s.ntex = int(xr(0x3F) & 15);
     if (s.ntex > 8) s.ntex = 8;
     s.nattr = 8 + 3 * s.ntex;
@@ -1006,6 +1020,7 @@ std::shared_ptr<const Gpu::Texture> Gpu::texture(int map) {
                 }
                 break;
             default:
+                ++stats_.unknown_textures;
                 break;  // unknown format: magenta
             }
         }
@@ -1044,12 +1059,12 @@ inline int div255(int x) { return (x + 128 + ((x + 128) >> 8)) >> 8; }
 // ---------------------------------------------------------------------------
 // Pixels: texture lookup, colour combining (TEV), alpha test, depth, blending.
 
-bool Gpu::shade(const DrawState& s, int x, int y, float zf, const float* attr) {
+int Gpu::shade(const DrawState& s, int x, int y, float zf, const float* attr) {
     const size_t at = size_t(y) * kEfbWidth + size_t(x);
     const uint32_t z = zf <= 0 ? 0 : zf >= 16777215.0f ? 0xFFFFFF : uint32_t(zf);
     const bool early = s.ztest && (s.early_z || s.trivial_alpha);
     if (early) {
-        if (!compare(s.zfunc, z, depth_[at])) return false;
+        if (!compare(s.zfunc, z, depth_[at])) return 1;
     }
     // The TEV's inputs as one bank of 4-component rows, so that each stage input is
     // a fixed position (and a stride of 0 to repeat alpha). See Stage.
@@ -1172,10 +1187,10 @@ bool Gpu::shade(const DrawState& s, int x, int y, float zf, const float* attr) {
         }
         if (!pass) {
             if (s.ztest && s.early_z && s.zwrite) depth_[at] = z;  // depth was already decided
-            return false;
+            return 2;
         }
     }
-    if (s.ztest && !early && !compare(s.zfunc, z, depth_[at])) return false;
+    if (s.ztest && !early && !compare(s.zfunc, z, depth_[at])) return 1;
     if (s.zwrite) depth_[at] = z;
 
     // Blending.
@@ -1227,7 +1242,7 @@ bool Gpu::shade(const DrawState& s, int x, int y, float zf, const float* attr) {
     }
     if (bm & 8) dst.r = uint8_t(out[0]), dst.g = uint8_t(out[1]), dst.b = uint8_t(out[2]);
     if ((bm & 0x10) && s.efb_alpha) dst.a = uint8_t((s.dst_alpha & 0x100) ? (s.dst_alpha & 0xFF) : out[3]);
-    return true;
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,11 +1434,17 @@ void Gpu::copy_to_texture(uint32_t trigger, int x0, int y0, int w, int h) {
 }
 
 std::string Gpu::summary() const {
-    char b[256];
-    std::snprintf(b, sizeof b, "render: %llu triangles (%llu culled), %llu pixels, %llu frame copies, %llu texture copies, %llu textures decoded",
-                  (unsigned long long)stats_.triangles, (unsigned long long)stats_.culled, (unsigned long long)stats_.pixels,
+    char b[512];
+    std::snprintf(b, sizeof b,
+                  "render: %llu draws, %llu triangles (%llu culled, %llu clipped away, %llu off screen), %llu pixels "
+                  "(%llu failed depth, %llu failed alpha), %llu frame copies, %llu texture copies, %llu textures decoded; "
+                  "not drawn yet: %llu draws with indirect textures, %llu with fog, %llu unknown texture formats",
+                  (unsigned long long)stats_.draws, (unsigned long long)stats_.triangles, (unsigned long long)stats_.culled,
+                  (unsigned long long)stats_.clipped, (unsigned long long)stats_.offscreen, (unsigned long long)stats_.pixels,
+                  (unsigned long long)stats_.z_rejected, (unsigned long long)stats_.alpha_rejected,
                   (unsigned long long)stats_.xfb_copies, (unsigned long long)stats_.texture_copies,
-                  (unsigned long long)stats_.textures_decoded);
+                  (unsigned long long)stats_.textures_decoded, (unsigned long long)stats_.indirect_draws,
+                  (unsigned long long)stats_.fog_draws, (unsigned long long)stats_.unknown_textures);
     return b;
 }
 
