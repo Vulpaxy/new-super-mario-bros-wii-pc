@@ -99,6 +99,9 @@ private:
     uint64_t fill_us_ = 0;
     double fill_avg_ms_ = 0;
     int frames_since_switch_ = 0;
+    bool skip_ = false;  // this frame isn't drawn (30 fps)
+    std::vector<uint8_t> last_xfb_;  // the last picture copied out, shown again on skipped frames
+    uint32_t last_xfb_info_[3] = {};  // stride, width, height
     struct State;
     std::unique_ptr<State> st_;
 };

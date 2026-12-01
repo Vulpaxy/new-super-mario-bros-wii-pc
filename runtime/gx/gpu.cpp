@@ -282,6 +282,16 @@ int quality_setting() {  // 0 auto, 1 high, 2 low
     return v;
 }
 
+// Frames drawn per second: 30 (the default) draws every other frame and shows each
+// one twice; the game itself still runs 60 times a second. NSMBW_FPS=60 draws all.
+bool every_other_frame() {
+    static const bool v = [] {
+        const char* e = std::getenv("NSMBW_FPS");
+        return !(e && std::atoi(e) >= 60);
+    }();
+    return v;
+}
+
 int render_threads() {
     if (const char* e = std::getenv("NSMBW_RENDER_THREADS")) return std::max(1, std::atoi(e));
     unsigned n = std::thread::hardware_concurrency();
@@ -563,6 +573,7 @@ void Gpu::draw(uint8_t op, const uint8_t* data, uint32_t count) {
     const int vat = op & 7, prim = (op >> 3) & 7;
     const uint32_t vsize = vertex_size(vat);
     State& s = *st_;
+    if (skip_) return;  // a frame that isn't drawn
     prepare();
     s.verts.resize(count);
     for (uint32_t i = 0; i < count; ++i) decode_vertex(data + size_t(i) * vsize, vat, s.verts[i]);
@@ -1518,6 +1529,18 @@ void Gpu::clear_efb(int x0, int y0, int w, int h) {
 void Gpu::efb_copy(uint32_t trigger) {
     const int x0 = int(bits(bp_[0x49], 0, 10)), y0 = int(bits(bp_[0x49], 10, 10));
     const int w = int(bits(bp_[0x4A], 0, 10)) + 1, h = int(bits(bp_[0x4A], 10, 10)) + 1;
+    if (skip_) {
+        // Nothing was drawn this frame: show the last picture again.
+        if (trigger & 0x4000) {
+            const uint32_t dest = (bp_[0x4B] & 0xFFFFFF) << 5;
+            if (uint8_t* p = memory && dest && !last_xfb_.empty() ? memory(dest, uint32_t(last_xfb_.size())) : nullptr)
+                std::memcpy(p, last_xfb_.data(), last_xfb_.size());
+            ++stats_.xfb_copies;
+            skip_ = false;
+            if (on_xfb_copy) on_xfb_copy(dest, last_xfb_info_[0], last_xfb_info_[1], last_xfb_info_[2]);
+        }
+        return;
+    }
     if (half_) {  // spread each drawn pixel over its 2x2 block
         for (int y = y0 & ~1; y < std::min(kEfbHeight, y0 + h); y += 2)
             for (int x = x0 & ~1; x < std::min(kEfbWidth, x0 + w); x += 2) {
@@ -1556,6 +1579,9 @@ void Gpu::efb_copy(uint32_t trigger) {
         }
         ++stats_.xfb_copies;
         choose_quality();
+        if (p) last_xfb_.assign(p, p + size_t(stride) * size_t(out_h));
+        last_xfb_info_[0] = stride, last_xfb_info_[1] = uint32_t(w), last_xfb_info_[2] = uint32_t(out_h);
+        skip_ = every_other_frame();
         if (on_xfb_copy) on_xfb_copy(dest, stride, uint32_t(w), uint32_t(out_h));
     } else {
         copy_to_texture(trigger, x0, y0, w, h);
@@ -1664,8 +1690,10 @@ void Gpu::choose_quality() {
         return;
     }
     fill_avg_ms_ = fill_avg_ms_ * 0.9 + ms * 0.1;
-    if (++frames_since_switch_ < 60) return;
-    const bool want_low = half_ ? fill_avg_ms_ * 4 > 9.0 : fill_avg_ms_ > 12.0;
+    if (++frames_since_switch_ < 30) return;
+    // A drawn frame has two refreshes (33 ms) at 30 fps, one (16.7 ms) at 60.
+    const double budget = every_other_frame() ? 24.0 : 12.0;
+    const bool want_low = half_ ? fill_avg_ms_ * 4 > budget * 0.75 : fill_avg_ms_ > budget;
     if (want_low != half_) {
         half_ = want_low;
         frames_since_switch_ = 0;

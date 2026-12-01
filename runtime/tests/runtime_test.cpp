@@ -111,6 +111,11 @@ void mmio_write(Context&, uint32_t ea, uint32_t v, int size) { hw::write(ea, v, 
 }  // namespace ppc
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    _putenv_s("NSMBW_FPS", "60");  // every copied frame is checked below
+#else
+    setenv("NSMBW_FPS", "60", 1);
+#endif
     std::vector<uint8_t> mem1(ppc::kMem1Size), mem2(ppc::kMem2Size);
     ppc::Context ctx;
     ctx.mem1 = mem1.data();

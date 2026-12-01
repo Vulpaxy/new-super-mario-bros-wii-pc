@@ -52,6 +52,7 @@ What the runtime provides so far:
   - `NSMBW_DUMP_FRAMES=<folder>` saves every 120th frame as a BMP there (the pictures stay on your PC).
   - `NSMBW_CULL=flip` or `off` changes which triangle faces are hidden, in case shapes are missing.
   - Picture quality drops automatically while drawing can't keep up (every other pixel in each direction: about four times less work, a blockier picture) and comes back when it can. `NSMBW_QUALITY=high` or `low` fixes it either way.
+  - The picture is drawn 30 times a second (every other frame, each shown twice) while the game itself runs at full speed. `NSMBW_FPS=60` draws every frame.
 - **Controls.** Keyboard and gamepads (XInput) stand in for a Wii Remote held sideways. The game's KPAD/WPAD calls are replaced so it sees one remote on channel 0. The mapping is read from `controls.ini` next to the game folder (written with the defaults on first run; `--controls <file>` for another). Defaults:
 
   | Action | Keyboard | Gamepad |
