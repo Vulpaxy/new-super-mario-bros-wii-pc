@@ -1,7 +1,12 @@
 #include "gpu.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <type_traits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -119,10 +124,19 @@ struct Gpu::Sv {
     float attr[kAttrs];  // premultiplied by iw
 };
 
+// Rows of the per-pixel TEV input bank: PREV, C0, C1, C2, then the texture colour,
+// the rasterised colour, constants 255 / 128 / 0, then each stage's konst colour.
+constexpr int kRowTex = 4, kRowRas = 5, kRowOne = 6, kRowHalf = 7, kRowZero = 8, kRowKonst = 9;
+constexpr int kBankRows = kRowKonst + 16;
+
 struct Stage {
     int ca, cb, cc, cd, cbias, csub, cshift, cclamp, cdest;
     int aa, ab, ac, ad, abias, asub, ashift, aclamp, adest;
+    int cbias_v, abias_v;
+    int in[4], step[4];  // colour inputs a b c d: bank position of component 0, and stride
+    int ain[4];          // alpha inputs: bank position
     int ras_swap[4], tex_swap[4];
+    bool tex_swapped;
     int kc[3], ka;
     int chan;  // 0, 1, or -1 for zero
     int texcoord;
@@ -132,7 +146,87 @@ struct Stage {
     bool linear;
 };
 
+// A triangle ready to fill: three screen vertices, edge ownership, bounds, and how
+// each interpolated value (depth, 1/w, attributes) changes per pixel step in x.
+struct Tri {
+    Gpu::Sv p[3];
+    int64_t bias[3];
+    int x0, x1, y0, y1;
+    double inv_area;
+    float d0[kAttrs + 2], d1[kAttrs + 2], dx[kAttrs + 2];  // [0] depth, [1] 1/w, then attributes
+};
+
+// Worker threads for filling. The calling thread takes part as worker 0; rows are
+// dealt out in bands of 8, so each pixel belongs to one thread and the order of
+// triangles at that pixel is kept.
+class Pool {
+public:
+    explicit Pool(int n) : n_(n) {
+        for (int i = 1; i < n; ++i)
+            threads_.emplace_back([this, i] {
+                uint64_t seen = 0;
+                for (;;) {
+                    std::unique_lock<std::mutex> lock(m_);
+                    wake_.wait(lock, [&] { return quit_ || gen_ != seen; });
+                    if (quit_) return;
+                    seen = gen_;
+                    const std::function<void(int)>* job = job_;
+                    lock.unlock();
+                    (*job)(i);
+                    lock.lock();
+                    if (--remaining_ == 0) done_.notify_one();
+                }
+            });
+    }
+    ~Pool() {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            quit_ = true;
+        }
+        wake_.notify_all();
+        for (std::thread& t : threads_) t.join();
+    }
+    int size() const { return n_; }
+    void run(const std::function<void(int)>& job) {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            job_ = &job;
+            remaining_ = n_ - 1;
+            ++gen_;
+        }
+        wake_.notify_all();
+        job(0);
+        std::unique_lock<std::mutex> lock(m_);
+        done_.wait(lock, [&] { return remaining_ == 0; });
+    }
+
+private:
+    int n_;
+    std::vector<std::thread> threads_;
+    std::mutex m_;
+    std::condition_variable wake_, done_;
+    uint64_t gen_ = 0;
+    int remaining_ = 0;
+    bool quit_ = false;
+    const std::function<void(int)>* job_ = nullptr;
+};
+
+int render_threads() {
+    if (const char* e = std::getenv("NSMBW_RENDER_THREADS")) return std::max(1, std::atoi(e));
+    unsigned n = std::thread::hardware_concurrency();
+    return int(std::min(16u, std::max(1u, n)));
+}
+
+inline int64_t floor_div(int64_t a, int64_t b) {  // b > 0
+    int64_t q = a / b;
+    return (a % b != 0 && a < 0) ? q - 1 : q;
+}
+
 struct Gpu::State {
+    int bank[kBankRows][4];  // TEV inputs that are fixed for a draw
+    int bank_rows = kRowKonst;
+    std::vector<Tri> tris;
+    std::unique_ptr<Pool> pool;
     std::vector<Vtx> verts;
     int nstages = 1, ntex = 0, nattr = 8;
     Stage stage[16];
@@ -436,6 +530,7 @@ void Gpu::draw(uint8_t op, const uint8_t* data, uint32_t count) {
         for (uint32_t i = 0; i < count; ++i) point(v[i]);
         break;
     }
+    flush();
 }
 
 void Gpu::triangle(const Vtx& a, const Vtx& b, const Vtx& c) {
@@ -545,35 +640,106 @@ void Gpu::raster(const Sv& a, const Sv& b0, const Sv& c0, bool may_cull) {
         }
     }
     if (area < 0) std::swap(v[1], v[2]), area = -area;
-    ++stats_.triangles;
     const Sv &p0 = *v[0], &p1 = *v[1], &p2 = *v[2];
     int64_t minx = std::min({p0.x, p1.x, p2.x}), maxx = std::max({p0.x, p1.x, p2.x});
     int64_t miny = std::min({p0.y, p1.y, p2.y}), maxy = std::max({p0.y, p1.y, p2.y});
-    int x0 = int(std::max<int64_t>(s.sx0, (minx - 8 + 15) >> 4)), x1 = int(std::min<int64_t>(s.sx1, (maxx - 8) >> 4));
-    int y0 = int(std::max<int64_t>(s.sy0, (miny - 8 + 15) >> 4)), y1 = int(std::min<int64_t>(s.sy1, (maxy - 8) >> 4));
-    if (x0 > x1 || y0 > y1) return;
+    Tri t;
+    t.x0 = int(std::max<int64_t>(s.sx0, (minx - 8 + 15) >> 4)), t.x1 = int(std::min<int64_t>(s.sx1, (maxx - 8) >> 4));
+    t.y0 = int(std::max<int64_t>(s.sy0, (miny - 8 + 15) >> 4)), t.y1 = int(std::min<int64_t>(s.sy1, (maxy - 8) >> 4));
+    ++stats_.triangles;
+    if (t.x0 > t.x1 || t.y0 > t.y1) return;
     auto owns = [](const Sv& p, const Sv& q) {
         int64_t dx = q.x - p.x, dy = q.y - p.y;
         return dy > 0 || (dy == 0 && dx < 0);
     };
-    const int64_t bias0 = owns(p1, p2) ? 0 : -1, bias1 = owns(p2, p0) ? 0 : -1, bias2 = owns(p0, p1) ? 0 : -1;
-    const double inv_area = 1.0 / double(area);
-    const int na = s.nattr;
-    float attr[kAttrs];
-    for (int y = y0; y <= y1; ++y) {
-        const int64_t py = int64_t(y) * 16 + 8;
-        int64_t px = int64_t(x0) * 16 + 8;
-        int64_t w0 = edge(p1, p2, px, py), w1 = edge(p2, p0, px, py), w2 = edge(p0, p1, px, py);
-        const int64_t s0 = -(p2.y - p1.y) * 16, s1 = -(p0.y - p2.y) * 16, s2 = -(p1.y - p0.y) * 16;
-        for (int x = x0; x <= x1; ++x, w0 += s0, w1 += s1, w2 += s2) {
-            if ((w0 + bias0) < 0 || (w1 + bias1) < 0 || (w2 + bias2) < 0) continue;
-            const float b0 = float(double(w0) * inv_area), b1 = float(double(w1) * inv_area), b2 = 1.0f - b0 - b1;
-            const float z = b0 * p0.z + b1 * p1.z + b2 * p2.z;
-            const float iw = b0 * p0.iw + b1 * p1.iw + b2 * p2.iw;
-            const float rw = iw != 0 ? 1.0f / iw : 0.0f;
-            for (int k = 0; k < na; ++k) attr[k] = (b0 * p0.attr[k] + b1 * p1.attr[k] + b2 * p2.attr[k]) * rw;
-            shade(x, y, z, attr);
+    t.p[0] = p0, t.p[1] = p1, t.p[2] = p2;
+    t.bias[0] = owns(p1, p2) ? 0 : -1, t.bias[1] = owns(p2, p0) ? 0 : -1, t.bias[2] = owns(p0, p1) ? 0 : -1;
+    t.inv_area = 1.0 / double(area);
+    // Value = A2 + b0 (A0 - A2) + b1 (A1 - A2); b0 and b1 change by these per pixel in x.
+    const double db0 = double(-(p2.y - p1.y) * 16) * t.inv_area, db1 = double(-(p0.y - p2.y) * 16) * t.inv_area;
+    auto plane = [&](int k, float a0, float a1, float a2) {
+        t.d0[k] = a0 - a2, t.d1[k] = a1 - a2;
+        t.dx[k] = float(db0 * t.d0[k] + db1 * t.d1[k]);
+    };
+    plane(0, p0.z, p1.z, p2.z);
+    plane(1, p0.iw, p1.iw, p2.iw);
+    for (int k = 0; k < s.nattr; ++k) plane(2 + k, p0.attr[k], p1.attr[k], p2.attr[k]);
+    s.tris.push_back(t);
+}
+
+// Fills the triangles collected for one draw: on the calling thread when they are
+// small, otherwise spread over the worker threads by rows.
+void Gpu::flush() {
+    State& s = *st_;
+    if (s.tris.empty()) return;
+    uint64_t area = 0;
+    for (const Tri& t : s.tris) area += uint64_t(t.x1 - t.x0 + 1) * uint64_t(t.y1 - t.y0 + 1);
+    if (!s.pool) s.pool.reset(new Pool(render_threads()));
+    const int n = s.pool->size();
+    if (n <= 1 || area < 4096) {
+        uint64_t px = 0;
+        for (const Tri& t : s.tris) fill(&t, 1, 0, px);
+        stats_.pixels += px;
+    } else {
+        std::atomic<uint64_t> total{0};
+        const std::function<void(int)> job = [&](int i) {
+            uint64_t px = 0;
+            for (const Tri& t : s.tris) fill(&t, n, i, px);
+            total += px;
+        };
+        s.pool->run(job);
+        stats_.pixels += total.load();
+    }
+    s.tris.clear();
+}
+
+// Fills the rows of one triangle that belong to worker `part` of `parts`: for each
+// row, the exact span of covered pixels, then values stepped along it.
+void Gpu::fill(const void* tri, int parts, int part, uint64_t& pixels) {
+    const Tri& t = *static_cast<const Tri*>(tri);
+    const Sv &p0 = t.p[0], &p1 = t.p[1], &p2 = t.p[2];
+    const int na = st_->nattr, nv = na + 2;
+    auto edge = [](const Sv& p, const Sv& q, int64_t x, int64_t y) {
+        return (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
+    };
+    const int64_t step[3] = {-(p2.y - p1.y) * 16, -(p0.y - p2.y) * 16, -(p1.y - p0.y) * 16};
+    float val[kAttrs + 2], attr[kAttrs];
+    for (int y = t.y0; y <= t.y1; ++y) {
+        if (parts > 1 && ((y >> 3) % parts) != part) continue;
+        const int64_t py = int64_t(y) * 16 + 8, px = int64_t(t.x0) * 16 + 8;
+        int64_t w[3] = {edge(p1, p2, px, py), edge(p2, p0, px, py), edge(p0, p1, px, py)};
+        int64_t kmin = 0, kmax = t.x1 - t.x0;
+        for (int e = 0; e < 3 && kmin <= kmax; ++e) {
+            const int64_t v = w[e] + t.bias[e], st = step[e];
+            if (st == 0) {
+                if (v < 0) kmin = kmax + 1;
+            } else if (st > 0) {
+                kmin = std::max(kmin, -floor_div(v, st));  // smallest k with v + st k >= 0
+            } else {
+                kmax = std::min(kmax, floor_div(v, -st));
+            }
         }
+        if (kmin > kmax) continue;
+        const double b0 = double(w[0] + step[0] * kmin) * t.inv_area, b1 = double(w[1] + step[1] * kmin) * t.inv_area;
+        const float base[2] = {p2.z, p2.iw};
+        for (int k = 0; k < nv; ++k) {
+            const float a2 = k < 2 ? base[k] : p2.attr[k - 2];
+            val[k] = float(a2 + b0 * t.d0[k] + b1 * t.d1[k]);
+        }
+        // Fixed-length loops (padded to 16 or 34 values) so the compiler can vectorise them.
+        auto span = [&](auto n) {
+            constexpr int N = decltype(n)::value;
+            alignas(16) float v[N], dx[N];
+            for (int j = 0; j < N; ++j) v[j] = j < nv ? val[j] : 0.0f, dx[j] = j < nv ? t.dx[j] : 0.0f;
+            for (int64_t k = kmin; k <= kmax; ++k) {
+                const float rw = v[1] != 0 ? 1.0f / v[1] : 0.0f;
+                for (int j = 0; j < N - 2; ++j) attr[j] = v[2 + j] * rw;
+                if (shade(t.x0 + int(k), y, v[0], attr)) ++pixels;
+                for (int j = 0; j < N; ++j) v[j] += dx[j];
+            }
+        };
+        if (nv <= 16) span(std::integral_constant<int, 16>());
+        else span(std::integral_constant<int, kAttrs + 2>());
     }
 }
 
@@ -633,6 +799,10 @@ void Gpu::prepare() {
         if (sel >= 16) return konst_[(sel - 16) % 4][(sel - 16) / 4];
         return 0;
     };
+    std::memcpy(s.bank, tev_reg_, sizeof tev_reg_);
+    for (int k = 0; k < 4; ++k)
+        s.bank[kRowTex][k] = s.bank[kRowRas][k] = 0, s.bank[kRowOne][k] = 255, s.bank[kRowHalf][k] = 128, s.bank[kRowZero][k] = 0;
+    s.bank_rows = kRowKonst + s.nstages;
     for (int i = 0; i < s.nstages; ++i) {
         Stage& g = s.stage[i];
         const uint32_t ce = bp_[0xC0 + 2 * i], ae = bp_[0xC1 + 2 * i];
@@ -652,9 +822,30 @@ void Gpu::prepare() {
         g.texcoord = int(bits(tref, 3, 3));
         const uint32_t chan = bits(tref, 7, 3);
         g.chan = chan == 0 ? 0 : chan == 1 ? 1 : -1;
+        g.cbias_v = g.cbias == 1 ? 128 : g.cbias == 2 ? -128 : 0;
+        g.abias_v = g.abias == 1 ? 128 : g.abias == 2 ? -128 : 0;
+        const int krow = kRowKonst + i;
+        s.bank[krow][0] = g.kc[0], s.bank[krow][1] = g.kc[1], s.bank[krow][2] = g.kc[2], s.bank[krow][3] = g.ka;
+        const int csel[4] = {g.ca, g.cb, g.cc, g.cd};
+        for (int j = 0; j < 4; ++j) {
+            const int sel = csel[j];
+            int row, rep;
+            if (sel < 8) row = sel / 2, rep = sel & 1;
+            else if (sel < 12) row = sel < 10 ? kRowTex : kRowRas, rep = sel & 1;
+            else row = sel == 12 ? kRowOne : sel == 13 ? kRowHalf : sel == 14 ? krow : kRowZero, rep = 0;
+            g.in[j] = row * 4 + (rep ? 3 : 0), g.step[j] = rep ? 0 : 1;
+        }
+        const int asel[4] = {g.aa, g.ab, g.ac, g.ad};
+        for (int j = 0; j < 4; ++j) {
+            const int sel = asel[j];
+            const int row = sel < 4 ? sel : sel == 4 ? kRowTex : sel == 5 ? kRowRas : sel == 6 ? krow : kRowZero;
+            g.ain[j] = row * 4 + 3;
+        }
+        g.tex_swapped = !(g.tex_swap[0] == 0 && g.tex_swap[1] == 1 && g.tex_swap[2] == 2 && g.tex_swap[3] == 3);
         g.tex = nullptr;
         if (bits(tref, 6, 1)) {
             g.tex = texture(map);
+            if (g.tex && !g.tex->width) g.tex = nullptr;
             const uint32_t mode0 = bp_[0x80 + (map < 4 ? map : 0x20 + map - 4)];
             g.wrap_s = int(bits(mode0, 0, 2)), g.wrap_t = int(bits(mode0, 2, 2));
             g.linear = bits(mode0, 4, 1);
@@ -768,6 +959,12 @@ const Gpu::Texture* Gpu::texture(int map) {
 
 namespace {
 inline int wrap(int i, int n, int mode) {
+    if (mode == 0) return i < 0 ? 0 : i >= n ? n - 1 : i;
+    if ((n & (n - 1)) == 0) {  // power of two (the usual case): no division
+        if (mode == 1) return i & (n - 1);
+        int m = i & (2 * n - 1);
+        return m < n ? m : 2 * n - 1 - m;
+    }
     if (mode == 1) {
         i %= n;
         return i < 0 ? i + n : i;
@@ -779,131 +976,133 @@ inline int wrap(int i, int n, int mode) {
     }
     return i < 0 ? 0 : i >= n ? n - 1 : i;
 }
+// Texel position in 1/256 texel, floored; clamped so far-off coordinates stay in range.
+inline int fixed8(float v) {
+    v = v < -4.0e6f ? -4.0e6f : v > 4.0e6f ? 4.0e6f : v;
+    float f = v * 256.0f;
+    int i = int(f);
+    return (float(i) > f) ? i - 1 : i;
+}
+inline int div255(int x) { return (x + 128 + ((x + 128) >> 8)) >> 8; }
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // Pixels: texture lookup, colour combining (TEV), alpha test, depth, blending.
 
-void Gpu::shade(int x, int y, float zf, const float* attr) {
+bool Gpu::shade(int x, int y, float zf, const float* attr) {
     State& s = *st_;
     const size_t at = size_t(y) * kEfbWidth + size_t(x);
     const uint32_t z = zf <= 0 ? 0 : zf >= 16777215.0f ? 0xFFFFFF : uint32_t(zf);
     const bool early = s.ztest && (s.early_z || s.trivial_alpha);
     if (early) {
-        if (!compare(s.zfunc, z, depth_[at])) return;
+        if (!compare(s.zfunc, z, depth_[at])) return false;
     }
-    int reg[4][4];
-    std::memcpy(reg, tev_reg_, sizeof reg);
+    // The TEV's inputs as one bank of 4-component rows, so that each stage input is
+    // a fixed position (and a stride of 0 to repeat alpha). See Stage.
+    int bank[kBankRows][4];
+    std::memcpy(bank, s.bank, sizeof(int) * 4 * size_t(s.bank_rows));
     int ras_all[3][4];
     for (int c = 0; c < 2; ++c)
         for (int k = 0; k < 4; ++k) ras_all[c][k] = clamp255(int(attr[4 * c + k] + 0.5f));
     for (int k = 0; k < 4; ++k) ras_all[2][k] = 0;
+    int* const flat = &bank[0][0];
 
-    const Stage* last = nullptr;
     for (int i = 0; i < s.nstages; ++i) {
         const Stage& g = s.stage[i];
-        last = &g;
-        int tex[4] = {255, 255, 255, 255};
-        if (g.tex && g.tex->width) {
+        int* tex = bank[kRowTex];
+        tex[0] = tex[1] = tex[2] = tex[3] = 255;
+        if (g.tex) {
             const Texture& t = *g.tex;
             const float* tc = &attr[8 + 3 * g.texcoord];
-            float q = tc[2];
-            if (q == 0) q = 1;
-            float u = tc[0] / q * g.ssize, v = tc[1] / q * g.tsize;
-            Rgba c;
+            const float q = tc[2] != 0 ? tc[2] : 1.0f;
+            const float u = tc[0] / q * g.ssize, v = tc[1] / q * g.tsize;
             if (!g.linear) {
-                int iu = wrap(int(std::floor(u)), t.width, g.wrap_s), iv = wrap(int(std::floor(v)), t.height, g.wrap_t);
-                c = t.texels[size_t(iv) * t.width + iu];
+                const int iu = wrap(fixed8(u) >> 8, t.width, g.wrap_s), iv = wrap(fixed8(v) >> 8, t.height, g.wrap_t);
+                const Rgba c = t.texels[size_t(iv) * t.width + iu];
                 tex[0] = c.r, tex[1] = c.g, tex[2] = c.b, tex[3] = c.a;
             } else {
-                u -= 0.5f, v -= 0.5f;
-                float fu = std::floor(u), fv = std::floor(v);
-                int iu = int(fu), iv = int(fv);
-                int wu = int((u - fu) * 256), wv = int((v - fv) * 256);
-                int u0 = wrap(iu, t.width, g.wrap_s), u1 = wrap(iu + 1, t.width, g.wrap_s);
-                int v0 = wrap(iv, t.height, g.wrap_t), v1 = wrap(iv + 1, t.height, g.wrap_t);
+                const int U = fixed8(u - 0.5f), V = fixed8(v - 0.5f);
+                const int iu = U >> 8, iv = V >> 8, wu = U & 255, wv = V & 255;
+                const int u0 = wrap(iu, t.width, g.wrap_s), u1 = wrap(iu + 1, t.width, g.wrap_s);
+                const int v0 = wrap(iv, t.height, g.wrap_t), v1 = wrap(iv + 1, t.height, g.wrap_t);
                 const Rgba &a = t.texels[size_t(v0) * t.width + u0], &b = t.texels[size_t(v0) * t.width + u1];
                 const Rgba &c2 = t.texels[size_t(v1) * t.width + u0], &d = t.texels[size_t(v1) * t.width + u1];
                 for (int k = 0; k < 4; ++k) {
-                    int top = (&a.r)[k] * (256 - wu) + (&b.r)[k] * wu;
-                    int bot = (&c2.r)[k] * (256 - wu) + (&d.r)[k] * wu;
+                    const int top = (&a.r)[k] * (256 - wu) + (&b.r)[k] * wu;
+                    const int bot = (&c2.r)[k] * (256 - wu) + (&d.r)[k] * wu;
                     tex[k] = (top * (256 - wv) + bot * wv + 32768) >> 16;
                 }
             }
+            if (g.tex_swapped) {
+                const int t0 = tex[g.tex_swap[0]], t1 = tex[g.tex_swap[1]], t2 = tex[g.tex_swap[2]], t3 = tex[g.tex_swap[3]];
+                tex[0] = t0, tex[1] = t1, tex[2] = t2, tex[3] = t3;
+            }
         }
         const int* rs = ras_all[g.chan < 0 ? 2 : g.chan];
-        int ras[4], tx[4];
-        for (int k = 0; k < 4; ++k) ras[k] = rs[g.ras_swap[k]], tx[k] = tex[g.tex_swap[k]];
+        int* ras = bank[kRowRas];
+        for (int k = 0; k < 4; ++k) ras[k] = rs[g.ras_swap[k]];
 
-        auto cin = [&](int sel, int k) -> int {
-            switch (sel) {
-            case 0: case 2: case 4: case 6: return reg[sel / 2][k];
-            case 1: case 3: case 5: case 7: return reg[sel / 2][3];
-            case 8: return tx[k];
-            case 9: return tx[3];
-            case 10: return ras[k];
-            case 11: return ras[3];
-            case 12: return 255;
-            case 13: return 128;
-            case 14: return g.kc[k];
-            default: return 0;
-            }
-        };
-        auto ain = [&](int sel) -> int {
-            switch (sel) {
-            case 0: case 1: case 2: case 3: return reg[sel][3];
-            case 4: return tx[3];
-            case 5: return ras[3];
-            case 6: return g.ka;
-            default: return 0;
-            }
-        };
-        auto op = [](int a, int b, int c, int d, int bias, int sub, int shift, int clamp) {
-            a &= 255, b &= 255, c &= 255;
-            c += c >> 7;
-            int lerp = (a * (256 - c) + b * c + 128) >> 8;
-            int v = d + (sub ? -lerp : lerp) + (bias == 1 ? 128 : bias == 2 ? -128 : 0);
-            v = shift == 1 ? v * 2 : shift == 2 ? v * 4 : shift == 3 ? v / 2 : v;
-            return clamp ? clamp255(v) : std::min(1023, std::max(-1024, v));
-        };
-        int ca[3], cb[3], out[4];
-        for (int k = 0; k < 3; ++k) ca[k] = cin(g.ca, k) & 255, cb[k] = cin(g.cb, k) & 255;
+        int out[4];
         if (g.cbias != 3) {
-            for (int k = 0; k < 3; ++k)
-                out[k] = op(ca[k], cb[k], cin(g.cc, k), cin(g.cd, k), g.cbias, g.csub, g.cshift, g.cclamp);
+            for (int k = 0; k < 3; ++k) {
+                const int A = flat[g.in[0] + k * g.step[0]] & 255, B = flat[g.in[1] + k * g.step[1]] & 255;
+                int C = flat[g.in[2] + k * g.step[2]] & 255;
+                const int D = flat[g.in[3] + k * g.step[3]];
+                C += C >> 7;
+                const int lerp = (A * (256 - C) + B * C + 128) >> 8;
+                int v = D + (g.csub ? -lerp : lerp) + g.cbias_v;
+                v = g.cshift == 3 ? v / 2 : v << g.cshift;
+                out[k] = g.cclamp ? clamp255(v) : std::min(1023, std::max(-1024, v));
+            }
         } else {  // compare modes
-            const int mode = g.cshift;
+            int ca[3], cb[3];
+            for (int k = 0; k < 3; ++k) ca[k] = flat[g.in[0] + k * g.step[0]] & 255, cb[k] = flat[g.in[1] + k * g.step[1]] & 255;
             for (int k = 0; k < 3; ++k) {
                 uint32_t A, B;
-                if (mode == 0) A = uint32_t(ca[0]), B = uint32_t(cb[0]);
-                else if (mode == 1) A = uint32_t(ca[1] << 8 | ca[0]), B = uint32_t(cb[1] << 8 | cb[0]);
-                else if (mode == 2) A = uint32_t(ca[2] << 16 | ca[1] << 8 | ca[0]), B = uint32_t(cb[2] << 16 | cb[1] << 8 | cb[0]);
+                if (g.cshift == 0) A = uint32_t(ca[0]), B = uint32_t(cb[0]);
+                else if (g.cshift == 1) A = uint32_t(ca[1] << 8 | ca[0]), B = uint32_t(cb[1] << 8 | cb[0]);
+                else if (g.cshift == 2) A = uint32_t(ca[2] << 16 | ca[1] << 8 | ca[0]), B = uint32_t(cb[2] << 16 | cb[1] << 8 | cb[0]);
                 else A = uint32_t(ca[k]), B = uint32_t(cb[k]);
-                bool pass = g.csub ? A == B : A > B;
-                int v = cin(g.cd, k) + (pass ? (cin(g.cc, k) & 255) : 0);
+                const bool pass = g.csub ? A == B : A > B;
+                const int v = flat[g.in[3] + k * g.step[3]] + (pass ? (flat[g.in[2] + k * g.step[2]] & 255) : 0);
                 out[k] = g.cclamp ? clamp255(v) : std::min(1023, std::max(-1024, v));
             }
         }
-        if (g.abias != 3) {
-            out[3] = op(ain(g.aa), ain(g.ab), ain(g.ac), ain(g.ad), g.abias, g.asub, g.ashift, g.aclamp);
-        } else {
-            const int mode = g.ashift;
-            uint32_t A, B;
-            int aa = ain(g.aa) & 255, ab = ain(g.ab) & 255;
-            if (mode == 0) A = uint32_t(ca[0]), B = uint32_t(cb[0]);
-            else if (mode == 1) A = uint32_t(ca[1] << 8 | ca[0]), B = uint32_t(cb[1] << 8 | cb[0]);
-            else if (mode == 2) A = uint32_t(ca[2] << 16 | ca[1] << 8 | ca[0]), B = uint32_t(cb[2] << 16 | cb[1] << 8 | cb[0]);
-            else A = uint32_t(aa), B = uint32_t(ab);
-            bool pass = g.asub ? A == B : A > B;
-            int v = ain(g.ad) + (pass ? (ain(g.ac) & 255) : 0);
+        {
+            const int A = flat[g.ain[0]] & 255, B = flat[g.ain[1]] & 255, D = flat[g.ain[3]];
+            int C = flat[g.ain[2]] & 255;
+            int v;
+            if (g.abias != 3) {
+                C += C >> 7;
+                const int lerp = (A * (256 - C) + B * C + 128) >> 8;
+                v = D + (g.asub ? -lerp : lerp) + g.abias_v;
+                v = g.ashift == 3 ? v / 2 : v << g.ashift;
+            } else {
+                uint32_t a2, b2;
+                const int* ca = &flat[g.in[0]];
+                const int* cb = &flat[g.in[1]];
+                const int s0 = g.step[0], s1 = g.step[1];
+                if (g.ashift == 0) a2 = uint32_t(ca[0] & 255), b2 = uint32_t(cb[0] & 255);
+                else if (g.ashift == 1) a2 = uint32_t((ca[s0] & 255) << 8 | (ca[0] & 255)), b2 = uint32_t((cb[s1] & 255) << 8 | (cb[0] & 255));
+                else if (g.ashift == 2)
+                    a2 = uint32_t((ca[2 * s0] & 255) << 16 | (ca[s0] & 255) << 8 | (ca[0] & 255)),
+                    b2 = uint32_t((cb[2 * s1] & 255) << 16 | (cb[s1] & 255) << 8 | (cb[0] & 255));
+                else a2 = uint32_t(A), b2 = uint32_t(B);
+                const bool pass = g.asub ? a2 == b2 : a2 > b2;
+                v = D + (pass ? C : 0);
+            }
             out[3] = g.aclamp ? clamp255(v) : std::min(1023, std::max(-1024, v));
         }
-        for (int k = 0; k < 3; ++k) reg[g.cdest][k] = out[k];
-        reg[g.adest][3] = out[3];
+        int* cd = bank[g.cdest];
+        cd[0] = out[0], cd[1] = out[1], cd[2] = out[2];
+        bank[g.adest][3] = out[3];
     }
     int src[4];
-    for (int k = 0; k < 3; ++k) src[k] = clamp255(reg[last ? last->cdest : 0][k]);
-    src[3] = clamp255(reg[last ? last->adest : 0][3]);
+    {
+        const Stage& last = s.stage[s.nstages - 1];
+        for (int k = 0; k < 3; ++k) src[k] = clamp255(bank[last.cdest][k]);
+        src[3] = clamp255(bank[last.adest][3]);
+    }
 
     // Alpha test.
     {
@@ -919,10 +1118,10 @@ void Gpu::shade(int x, int y, float zf, const float* attr) {
         }
         if (!pass) {
             if (s.ztest && s.early_z && s.zwrite) depth_[at] = z;  // depth was already decided
-            return;
+            return false;
         }
     }
-    if (s.ztest && !early && !compare(s.zfunc, z, depth_[at])) return;
+    if (s.ztest && !early && !compare(s.zfunc, z, depth_[at])) return false;
     if (s.zwrite) depth_[at] = z;
 
     // Blending.
@@ -934,21 +1133,16 @@ void Gpu::shade(int x, int y, float zf, const float* attr) {
         if (bm & 0x800) {
             for (int k = 0; k < 4; ++k) out[k] = clamp255(d[k] - src[k]);
         } else {
-            auto factor = [&](int f, bool for_src, int k) -> int {
-                switch (f) {
-                case 0: return 0;
-                case 1: return 255;
-                case 2: return for_src ? d[k] : src[k];
-                case 3: return 255 - (for_src ? d[k] : src[k]);
-                case 4: return src[3];
-                case 5: return 255 - src[3];
-                case 6: return d[3];
-                default: return 255 - d[3];
-                }
-            };
+            // Factors: zero, one, the other side's colour (and inverse), source alpha
+            // (and inverse), destination alpha (and inverse).
             const int sf = int(bits(bm, 8, 3)), df = int(bits(bm, 5, 3));
-            for (int k = 0; k < 4; ++k)
-                out[k] = clamp255((src[k] * factor(sf, true, k) + d[k] * factor(df, false, k) + 127) / 255);
+            int fs[4], fd[4];
+            for (int k = 0; k < 4; ++k) {
+                const int per[8] = {0, 255, d[k], 255 - d[k], src[3], 255 - src[3], d[3], 255 - d[3]};
+                const int perd[8] = {0, 255, src[k], 255 - src[k], src[3], 255 - src[3], d[3], 255 - d[3]};
+                fs[k] = per[sf], fd[k] = perd[df];
+            }
+            for (int k = 0; k < 4; ++k) out[k] = clamp255(div255(src[k] * fs[k] + d[k] * fd[k]));
         }
     } else if (bm & 2) {
         for (int k = 0; k < 4; ++k) {
@@ -979,7 +1173,7 @@ void Gpu::shade(int x, int y, float zf, const float* attr) {
     }
     if (bm & 8) dst.r = uint8_t(out[0]), dst.g = uint8_t(out[1]), dst.b = uint8_t(out[2]);
     if ((bm & 0x10) && s.efb_alpha) dst.a = uint8_t((s.dst_alpha & 0x100) ? (s.dst_alpha & 0xFF) : out[3]);
-    ++stats_.pixels;
+    return true;
 }
 
 // ---------------------------------------------------------------------------

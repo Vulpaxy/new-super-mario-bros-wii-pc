@@ -8,8 +8,8 @@
 // frame buffer (YUV, shown by the window) or textures, in the formats the game
 // expects, so everything that reads them back sees what the hardware would produce.
 //
-// It aims to be correct before fast: one thread, no mipmaps, no indirect textures
-// and no fog yet.
+// Large draws are filled on several threads, by rows. Not done yet: mipmaps,
+// indirect textures and fog.
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -66,8 +66,10 @@ private:
     void point(const Vtx& a);
     bool to_screen(const Vtx& v, Sv& out) const;
     void raster(const Sv& a, const Sv& b, const Sv& c, bool may_cull);
+    void flush();  // fill the triangles collected for a draw
+    void fill(const void* tri, int parts, int part, uint64_t& pixels);
     void prepare();  // per-draw state decoded from registers
-    void shade(int x, int y, float z, const float* attr);
+    bool shade(int x, int y, float z, const float* attr);  // true if the pixel was written
     const Texture* texture(int map);
     void efb_copy(uint32_t trigger);
     void copy_to_texture(uint32_t trigger, int x0, int y0, int w, int h);
