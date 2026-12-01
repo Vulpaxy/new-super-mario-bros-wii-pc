@@ -12,11 +12,11 @@ if(NSMBW_GENERATED_DIR)
   if(NSMBW_TRACE)
     target_compile_definitions(nsmbw PRIVATE PPC_ENABLE_TRACE)
   endif()
-  # The renderer runs per pixel: always optimise it fully (later flags win).
+  # The renderer and frame conversion run per pixel: always optimise them fully (later flags win).
   if(MSVC)
-    set_source_files_properties(gx/gpu.cpp PROPERTIES COMPILE_OPTIONS "/O2")
+    set_source_files_properties(gx/gpu.cpp video/window.cpp PROPERTIES COMPILE_OPTIONS "/O2")
   else()
-    set_source_files_properties(gx/gpu.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+    set_source_files_properties(gx/gpu.cpp video/window.cpp PROPERTIES COMPILE_OPTIONS "-O2")
   endif()
   if(MSVC)
     # Generated files are huge: allow many sections, keep optimisation light for build time.

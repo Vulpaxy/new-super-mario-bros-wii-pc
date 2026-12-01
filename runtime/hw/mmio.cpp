@@ -7,11 +7,13 @@
 #include "mmio.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <map>
+#include <unordered_map>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -23,8 +25,8 @@
 namespace hw {
 namespace {
 
-std::map<uint32_t, uint32_t> g_regs;          // keyed by 4-byte-aligned physical address
-std::map<uint32_t, MmioStats> g_stats;        // keyed by exact physical address
+std::unordered_map<uint32_t, uint32_t> g_regs;         // keyed by 4-byte-aligned physical address
+std::unordered_map<uint32_t, MmioStats> g_stats;       // keyed by exact physical address
 std::recursive_mutex g_mutex;  // recursive: the GPU thread's callbacks also run inside writes (no GPU thread)
 bool g_dsp_mail_valid = false;               // DSP->CPU mailbox has unread mail
 uint32_t g_dsp_mail = 0x8071FEED;            // what the DSP's boot code sends
@@ -78,6 +80,11 @@ uint64_t g_frames = 0;  // copies out to a frame buffer
 constexpr uint16_t kPeTokenEnable = 0x01, kPeFinishEnable = 0x02, kPeToken_ = 0x04, kPeFinish = 0x08;
 uint32_t g_hollywood_irq = 0;  // latched Hollywood interrupt flags other than IPC
 uint64_t g_next_vi_us = 0;
+// NSMBW_FRAME_LOG: one line per copied frame with its timing, to see what paces it.
+const bool g_frame_log = std::getenv("NSMBW_FRAME_LOG") != nullptr;
+uint64_t g_vi_count = 0, g_last_vi_us = 0, g_last_copy_us = 0, g_last_copy_vi = 0, g_last_finish_us = 0;
+std::atomic<uint64_t> g_gpu_busy_us{0};
+uint64_t g_busy_at_copy = 0;
 constexpr uint64_t kFrameUs = 16683;  // NTSC 59.94 Hz
 
 uint64_t micros() {
@@ -269,11 +276,13 @@ void gather_pipe_write(uint32_t v, int size) {
     bool linked = (read16_raw(0x0C000002) & 0x10) && (cp_base & 0x03FFFFE0u) == base;
     if (linked) {
         if (g_gpu_queue.running) {
+            bool was_empty;
             {
                 std::lock_guard<std::mutex> q(g_gpu_queue.m);
+                was_empty = g_gpu_queue.bytes.empty();
                 for (int i = size - 1; i >= 0; --i) g_gpu_queue.bytes.push_back(uint8_t(v >> (8 * i)));
             }
-            g_gpu_queue.work.notify_one();
+            if (was_empty) g_gpu_queue.work.notify_one();  // the GPU thread only sleeps on an empty queue
         } else {
             g_fifo.write(v, size);
         }
@@ -295,7 +304,7 @@ void on_bp(uint32_t cmd) {
     if (reg != 0x45 && reg != 0x47 && reg != 0x48) return;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     uint16_t pe = read16_raw(kPeIrq);
-    if (reg == 0x45) pe |= kPeFinish;                        // PE_DONE: drawing finished
+    if (reg == 0x45) pe |= kPeFinish, g_last_finish_us = micros();  // PE_DONE: drawing finished
     if (reg == 0x47 || reg == 0x48) write16_raw(kPeToken, uint16_t(value));  // PE_TOKEN(_INT)
     if (reg == 0x48) pe |= kPeToken_;
     write16_raw(kPeIrq, pe);
@@ -404,6 +413,14 @@ void set_memory(uint8_t* mem1, uint8_t* mem2) {
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
         g_xfb = {addr, stride, width, height};
         ++g_frames;
+        if (g_frame_log && g_frames <= 600) {
+            const uint64_t now = micros(), busy = g_gpu_busy_us.load();
+            std::fprintf(stderr, "[frame] %llu: +%.1f ms, %llu VI, %.1f ms after VI, GPU busy %.1f ms, last draw-done %.1f ms ago\n",
+                         (unsigned long long)g_frames, (now - g_last_copy_us) / 1000.0,
+                         (unsigned long long)(g_vi_count - g_last_copy_vi), (now - g_last_vi_us) / 1000.0,
+                         (busy - g_busy_at_copy) / 1000.0, g_last_finish_us ? (now - g_last_finish_us) / 1000.0 : -1.0);
+            g_last_copy_us = now, g_last_copy_vi = g_vi_count, g_busy_at_copy = busy;
+        }
     };
 }
 
@@ -419,7 +436,9 @@ void start_gpu_thread() {
                 work.swap(g_gpu_queue.bytes);
                 g_gpu_queue.busy = true;
             }
+            const uint64_t t0 = micros();
             g_fifo.write_bytes(work.data(), work.size());
+            g_gpu_busy_us += micros() - t0;
             work.clear();
             {
                 std::lock_guard<std::mutex> q(g_gpu_queue.m);
@@ -452,7 +471,9 @@ void tick() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     uint64_t now = micros();
     if (now >= g_next_vi_us) {
-        g_next_vi_us = now + kFrameUs;
+        // Keep a steady 59.94 Hz: step from the scheduled time, not from when the tick ran.
+        g_next_vi_us = (now - g_next_vi_us > kFrameUs) ? now + kFrameUs : g_next_vi_us + kFrameUs;
+        ++g_vi_count, g_last_vi_us = now;
         // Vertical retrace is when the video encoder reads the frame buffer, so this
         // is when the window is updated. The address comes from the VI registers
         // (VISetNextFrameBuffer), and the shape from the last copy to it.
@@ -495,7 +516,9 @@ void tick() {
 
 std::vector<std::pair<uint32_t, MmioStats>> stats() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    return {g_stats.begin(), g_stats.end()};
+    std::vector<std::pair<uint32_t, MmioStats>> v(g_stats.begin(), g_stats.end());
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    return v;
 }
 
 }  // namespace hw
