@@ -3,7 +3,7 @@
 // New Super Mario Bros. Wii keeps most of its game code in a few LZ11-compressed
 // REL files under files/rels. On the Wii they are read into the heap and linked by
 // OSLink. Here every module is linked ahead of time at a fixed address in a reserved
-// part of MEM2, so the recompiler can translate it like main.dol. The recompiler and
+// part of MEM2 (where IOS lives on a real Wii), so the recompiler can translate it like main.dol. The recompiler and
 // the runtime use this same code, so the image the runtime copies into memory is the
 // image that was recompiled.
 #pragma once
@@ -23,6 +23,10 @@ struct Module {
     std::vector<uint8_t> image;  // decompressed file; linked by link_all()
     uint32_t address = 0;        // where the image goes
     uint32_t bss_address = 0, bss_size = 0;
+    // Relative branches (REL24/REL14) as (site, true target). From MEM2 a branch to
+    // main.dol is out of range, so the patched instruction is wrong; the recompiler
+    // uses these targets instead (the image's code is never executed from memory).
+    std::vector<std::pair<uint32_t, uint32_t>> branch_targets;
 };
 
 struct Section {

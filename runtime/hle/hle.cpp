@@ -100,7 +100,7 @@ bool os_link(Context& c) {
     if (g_modules.empty()) {
         std::string err;
         g_modules = rel::load_folder(g_game_root / "files" / "rels", err);
-        if (err.empty() && !g_modules.empty()) rel::link_all(g_modules, 0x933E0000, err);
+        if (err.empty() && !g_modules.empty()) rel::link_all(g_modules, 0x94000000, err);
         if (!err.empty()) std::fprintf(stderr, "[rel] %s\n", err.c_str());
     }
     const rel::Module* m = nullptr;

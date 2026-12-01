@@ -6,3 +6,6 @@
 801AC470 DCFlushRange
 801AC4A0 DCStoreRange
 801AC560 DCInvalidateRange
+801B1F20 OSLink
+801B1F30 OSLinkFixed
+801B2190 OSUnlink

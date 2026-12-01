@@ -158,8 +158,14 @@ uint32_t link_all(std::vector<Module>& mods, uint32_t region_end, std::string& e
                 case 7: case 8: case 9:                                                       // ADDR14 (+ hints)
                     wr32(b, pos_off, (x & ~0xFFFCu) | (S & 0xFFFCu));
                     break;
-                case 10: wr32(b, pos_off, (x & ~0x03FFFFFCu) | ((S - P) & 0x03FFFFFCu)); break;  // REL24
-                case 11: case 12: case 13: wr32(b, pos_off, (x & ~0xFFFCu) | ((S - P) & 0xFFFCu)); break;  // REL14
+                case 10:  // REL24
+                    wr32(b, pos_off, (x & ~0x03FFFFFCu) | ((S - P) & 0x03FFFFFCu));
+                    m.branch_targets.push_back({P, S});
+                    break;
+                case 11: case 12: case 13:  // REL14
+                    wr32(b, pos_off, (x & ~0xFFFCu) | ((S - P) & 0xFFFCu));
+                    m.branch_targets.push_back({P, S});
+                    break;
                 case 26: wr32(b, pos_off, S - P); break;                                      // REL32
                 default:
                     err = m.name + ": unknown relocation type " + std::to_string(type);

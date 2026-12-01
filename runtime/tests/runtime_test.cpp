@@ -303,8 +303,9 @@ int main(int argc, char** argv) {
         std::string err;
         auto mods = rel::load_folder(dir, err);
         CHECK(err.empty() && mods.size() == 1);
-        uint32_t start = rel::link_all(mods, 0x933E0000, err);
-        CHECK(err.empty() && start == mods[0].address && start < 0x933E0000);
+        uint32_t start = rel::link_all(mods, 0x94000000, err);
+        CHECK(err.empty() && start == mods[0].address && start < 0x94000000);
+        CHECK(mods[0].branch_targets.size() == 1 && mods[0].branch_targets[0].second == 0x80004000);
         const auto& L = mods[0];
         auto rd = [&](uint32_t off) { return uint32_t(L.image[off]) << 24 | L.image[off + 1] << 16 | L.image[off + 2] << 8 | L.image[off + 3]; };
         CHECK(rd(0xA0) == L.address + 0x84);                                     // ADDR32 to own text

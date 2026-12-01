@@ -359,8 +359,17 @@ EmitResult emit_ps(uint32_t addr, const Fields& f) {
 
 }  // namespace
 
+std::unordered_map<uint32_t, uint32_t> g_branch_override;
+
 bool branch_target(uint32_t addr, uint32_t raw, uint32_t& target) {
     uint32_t op = raw >> 26;
+    if (op == 18 || op == 16) {
+        auto it = g_branch_override.find(addr);
+        if (it != g_branch_override.end()) {
+            target = it->second;
+            return true;
+        }
+    }
     bool aa = raw & 2;
     if (op == 18) {
         int32_t li = int32_t(raw << 6) >> 6 & ~3;

@@ -66,8 +66,9 @@ std::string hexaddr(uint32_t a) {
     return b;
 }
 
-// REL modules are linked to end just below the IPC buffer at the top of MEM2.
-constexpr uint32_t kRelRegionEnd = 0x933E0000;
+// REL modules are linked at the top of MEM2, in the 12 MB IOS keeps for itself on a
+// real Wii (0x93400000-0x94000000), so the game's own memory budget is untouched.
+constexpr uint32_t kRelRegionEnd = 0x94000000;
 
 // Conservative: true if the instruction may write GPR r.
 bool writes_gpr(uint32_t raw, uint32_t r) {
@@ -277,6 +278,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "error: %s\n", err.c_str());
             return 1;
         }
+        for (const auto& m : modules)
+            for (auto [site, target] : m.branch_targets) g_branch_override[site] = target;
         for (const auto& m : modules) {
             for (const auto& sec : rel::sections(m)) {
                 if (sec.address < m.address || sec.address - m.address + uint64_t(sec.size) > m.image.size()) continue;  // bss
