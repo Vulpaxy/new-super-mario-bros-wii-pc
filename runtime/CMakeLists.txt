@@ -7,8 +7,8 @@ option(NSMBW_TRACE "Record every recompiled function call (slower; for debugging
 if(NSMBW_GENERATED_DIR)
   file(GLOB NSMBW_GENERATED_SOURCES CONFIGURE_DEPENDS "${NSMBW_GENERATED_DIR}/*.cpp")
   add_executable(nsmbw boot/main.cpp cpu/dol_loader.cpp cpu/exceptions.cpp hw/mmio.cpp hw/ios.cpp fs/disc_files.cpp
-                       gx/fifo.cpp fs/rel.cpp hle/hle.cpp ${NSMBW_GENERATED_SOURCES})
-  target_include_directories(nsmbw PRIVATE cpu hw fs gx "${NSMBW_GENERATED_DIR}")
+                       gx/fifo.cpp fs/rel.cpp video/window.cpp hle/hle.cpp ${NSMBW_GENERATED_SOURCES})
+  target_include_directories(nsmbw PRIVATE cpu hw fs gx video "${NSMBW_GENERATED_DIR}")
   if(NSMBW_TRACE)
     target_compile_definitions(nsmbw PRIVATE PPC_ENABLE_TRACE)
   endif()
@@ -22,6 +22,6 @@ if(NSMBW_GENERATED_DIR)
 endif()
 
 # Runtime tests that need no game: threads, interrupts, IOS.
-add_executable(nsmbw-runtime-test tests/runtime_test.cpp cpu/exceptions.cpp hw/mmio.cpp hw/ios.cpp fs/disc_files.cpp gx/fifo.cpp fs/rel.cpp)
-target_include_directories(nsmbw-runtime-test PRIVATE cpu hw fs gx)
+add_executable(nsmbw-runtime-test tests/runtime_test.cpp cpu/exceptions.cpp hw/mmio.cpp hw/ios.cpp fs/disc_files.cpp gx/fifo.cpp fs/rel.cpp video/window.cpp)
+target_include_directories(nsmbw-runtime-test PRIVATE cpu hw fs gx video)
 add_test(NAME runtime_test COMMAND nsmbw-runtime-test ${CMAKE_CURRENT_BINARY_DIR})

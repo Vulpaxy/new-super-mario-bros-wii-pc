@@ -6,11 +6,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ios.h"
 #include "rel.h"
+#include "window.h"
 #include "mmio.h"
 #include "ppc_context.h"
 
@@ -179,6 +182,23 @@ int main(int argc, char** argv) {
     CHECK(hw::summary().find("1 draws (3 vertices)") != std::string::npos);
     CHECK(ppc::read32(ctx, 0xCC003014) == 0x00400000 + 6 + 6 + 3 + 36 + 5 + 0);  // write pointer advanced
     CHECK(ppc::read8(ctx, 0x80400000) == 0x08);                              // bytes landed in memory
+    // Copying out to a frame buffer fills it with the clear colour, and the retrace
+    // converts it for the window: a red clear must come back as red pixels.
+    const uint32_t xfb = 0x10200000;  // the copy and VI registers hold physical addresses
+    gp8(0x61), gp32(0x4A000000 | (29 << 10) | 39);   // 40x30
+    gp8(0x61), gp32(0x4B000000 | (xfb >> 5));
+    gp8(0x61), gp32(0x4D000000 | (96 >> 5));         // stride 96 bytes (32-byte units)
+    gp8(0x61), gp32(0x4F00FFFF);                     // clear alpha FF, red FF
+    gp8(0x61), gp32(0x50000000);                     // clear green 0, blue 0
+    gp8(0x61), gp32(0x52004000);                     // copy to XFB
+    ppc::write32(ctx, 0xCC00201C, 0x10000000 | (xfb >> 5));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));  // the next vertical retrace
+    hw::tick();
+    int fw = 0, fh = 0;
+    const uint32_t* frame = video::last_frame(fw, fh);
+    CHECK(frame && fw == 40 && fh == 30);
+    CHECK((frame[0] >> 16) > 0xD0 && (frame[0] & 0xFFFF) < 0x2020);  // red
+    CHECK(hw::summary().find("40x30") != std::string::npos);
     // Recording a display list: CPU FIFO elsewhere, unlinked; PE_DONE is not seen.
     ppc::write32(ctx, 0xCC00300C, 0x00500000), ppc::write32(ctx, 0xCC003010, 0x00500FFC), ppc::write32(ctx, 0xCC003014, 0x00500000);
     ppc::write16(ctx, 0xCC000002, 0x0001);

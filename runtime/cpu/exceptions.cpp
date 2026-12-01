@@ -35,6 +35,7 @@
 #endif
 
 #include "mmio.h"
+#include "window.h"
 #include "ppc_context.h"
 
 namespace ppc {
@@ -260,6 +261,11 @@ void write_decrementer(uint32_t v) {
 void poll(Context& c) {
     c.poll_budget = 20000;
     hw::tick();
+    // The window belongs to whichever thread runs the game, which is this one.
+    if (!video::pump()) {
+        std::fprintf(stderr, "window closed\n");
+        std::exit(0);
+    }
     for (int round = 0; round < 8 && (c.msr & kMsrEE); ++round) {
         if (g_dec_armed && int64_t(timebase() - g_dec_deadline) >= 0) {
             g_dec_armed = false;  // the handler re-arms it
