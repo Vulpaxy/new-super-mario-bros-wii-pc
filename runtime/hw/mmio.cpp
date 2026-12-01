@@ -6,8 +6,10 @@
 // Every register's read and write counts are kept for the watchdog report.
 #include "mmio.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -25,6 +27,17 @@ uint32_t g_dsp_mail = 0x8071FEED;            // what the DSP's boot code sends
 std::deque<uint32_t> g_dsp_outbox;           // further DSP->CPU mail, each with an interrupt
 uint16_t g_cpu_mail_hi = 0;                  // CPU->DSP mail, high half written first
 bool g_dsp_expect_init_vector = false;
+bool g_dsp_expect_cmdlist = false;
+uint64_t g_next_ai_dma_us = 0;
+// What the DSP answers after an AX command list. 0xDCD10002 (yield) by default;
+// NSMBW_AX_REPLY=<hex> overrides it for experiments.
+uint32_t ax_reply() {
+    static uint32_t r = [] {
+        const char* e = std::getenv("NSMBW_AX_REPLY");
+        return e ? uint32_t(std::strtoul(e, nullptr, 16)) : 0xDCD10002u;
+    }();
+    return r;
+}
 const auto g_start = std::chrono::steady_clock::now();
 
 // IPC with IOS (Hollywood registers 0x0D000000..0x0D00000B, PPC side).
@@ -118,8 +131,8 @@ uint32_t pi_cause() {
         uint32_t w = get_word(r);
         if ((w & 0x80000000u) && (w & 0x10000000u)) c |= 0x100;
     }
-    uint16_t csr = read16_raw(kDspCsr);  // DSP, ARAM and AI DMA interrupts with their masks
-    if (csr & (csr << 1) & (kCsrAidInt | kCsrArInt | kCsrDspInt)) c |= 0x40;
+    uint16_t csr = read16_raw(kDspCsr);  // DSP, ARAM and AI DMA interrupts; each mask bit sits one above
+    if (csr & (csr >> 1) & (kCsrAidInt | kCsrArInt | kCsrDspInt)) c |= 0x40;
     return c;
 }
 
@@ -147,6 +160,14 @@ void dsp_receive(uint32_t mail) {
         return;
     }
     if (mail == 0x80F3D001) g_dsp_expect_init_vector = true;
+    // AX: 0xBABExxxx announces a command list, whose address comes next. The list is
+    // not run yet (silence); the DSP just reports the frame as finished.
+    if (g_dsp_expect_cmdlist) {
+        g_dsp_expect_cmdlist = false;
+        dsp_send(ax_reply());
+        return;
+    }
+    if ((mail >> 16) == 0xBABE) g_dsp_expect_cmdlist = true;
 }
 
 // Special read behaviour. Returns true if it produced the value.
@@ -276,11 +297,23 @@ uint32_t pending_interrupts() {
 void tick() {
     std::lock_guard<std::mutex> lock(g_mutex);
     uint64_t now = micros();
-    if (now < g_next_vi_us) return;
-    g_next_vi_us = now + kFrameUs;
-    // Vertical retrace: raise display interrupt 0 if the game enabled it.
-    uint32_t w = get_word(0x0C002030);
-    if (w & 0x10000000u) set_word(0x0C002030, w | 0x80000000u);
+    if (now >= g_next_vi_us) {
+        g_next_vi_us = now + kFrameUs;
+        // Vertical retrace: raise display interrupt 0 if the game enabled it.
+        uint32_t w = get_word(0x0C002030);
+        if (w & 0x10000000u) set_word(0x0C002030, w | 0x80000000u);
+    }
+    // AI DMA (0x0C005036: bit 15 enable, low bits length in 32-byte blocks): each block
+    // "plays" for its length at 32 kHz stereo 16-bit, then AIDINT asks for the next.
+    uint16_t ai = read16_raw(0x0C005036);
+    if (!(ai & 0x8000)) {
+        g_next_ai_dma_us = 0;
+    } else if (!g_next_ai_dma_us) {
+        g_next_ai_dma_us = now + std::max<uint64_t>(250 * (ai & 0x7FFF), 1000);
+    } else if (now >= g_next_ai_dma_us) {
+        g_next_ai_dma_us = now + std::max<uint64_t>(250 * (ai & 0x7FFF), 1000);
+        write16_raw(kDspCsr, uint16_t(read16_raw(kDspCsr) | kCsrAidInt));
+    }
 }
 
 std::vector<std::pair<uint32_t, MmioStats>> stats() {

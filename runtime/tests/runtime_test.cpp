@@ -144,6 +144,18 @@ int main(int argc, char** argv) {
     CHECK(g_irqs == 1);
     CHECK(ctx.gpr[5] == 0x55555555 && ctx.msr == 0x8000);
     CHECK(hw::pending_interrupts() == 0);
+
+    // DSP: booting a task is answered with DSP_INIT and a DSP interrupt.
+    ppc::write32(ctx, 0xCC003004, 0x40);       // PI mask: DSP
+    ppc::write16(ctx, 0xCC00500A, 0x0100);     // DSPINTMSK
+    CHECK(hw::pending_interrupts() == 0);
+    ppc::write32(ctx, 0xCC005000, 0x80F3D001);
+    ppc::write32(ctx, 0xCC005000, 0x00000010);
+    CHECK(hw::pending_interrupts() == 0x40);
+    CHECK(ppc::read16(ctx, 0xCC005004) == 0xDCD1 && ppc::read16(ctx, 0xCC005006) == 0x0000);
+    ppc::write16(ctx, 0xCC00500A, 0x0180);     // acknowledge (write 1 to clear)
+    CHECK(hw::pending_interrupts() == 0);
+    ppc::write32(ctx, 0xCC003004, 0);
     std::printf("interrupts ok\n");
 
     // --- IOS: open /dev/di and read a file back through the IPC registers.
