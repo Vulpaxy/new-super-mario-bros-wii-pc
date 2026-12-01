@@ -41,6 +41,12 @@ const Name kKeys[] = {
     {"Shift", 0x10}, {"Ctrl", 0x11}, {"Alt", 0x12}, {"Tab", 0x09}, {"Backspace", 0x08},
     {"F1", 0x70}, {"F2", 0x71}, {"F3", 0x72}, {"F4", 0x73}, {"F5", 0x74}, {"F6", 0x75},
     {"F7", 0x76}, {"F8", 0x77}, {"F9", 0x78}, {"F10", 0x79}, {"F11", 0x7A}, {"F12", 0x7B},
+    {"Insert", 0x2D}, {"Delete", 0x2E}, {"Home", 0x24}, {"End", 0x23}, {"PageUp", 0x21}, {"PageDown", 0x22},
+    {"Semicolon", 0xBA}, {"Equals", 0xBB}, {"Comma", 0xBC}, {"Dash", 0xBD}, {"Period", 0xBE}, {"Slash", 0xBF},
+    {"Backquote", 0xC0}, {"LBracket", 0xDB}, {"Backslash", 0xDC}, {"RBracket", 0xDD}, {"Quote", 0xDE},
+    {"Num0", 0x60}, {"Num1", 0x61}, {"Num2", 0x62}, {"Num3", 0x63}, {"Num4", 0x64}, {"Num5", 0x65},
+    {"Num6", 0x66}, {"Num7", 0x67}, {"Num8", 0x68}, {"Num9", 0x69}, {"NumPlus", 0x6B}, {"NumMinus", 0x6D},
+    {"NumStar", 0x6A}, {"NumSlash", 0x6F}, {"NumPeriod", 0x6E}, {"CapsLock", 0x14},
 };
 // Gamepad (XInput) buttons; triggers and stick directions are given bits above 16.
 const Name kPad[] = {
@@ -76,6 +82,11 @@ int key_code(const std::string& name) {
     if (name.size() == 1 && std::isalnum((unsigned char)name[0])) return std::toupper((unsigned char)name[0]);
     for (const Name& k : kKeys)
         if (iequal(name, k.name)) return k.code;
+    if (name.size() > 2 && (name[0] == 'V' || name[0] == 'v') && (name[1] == 'K' || name[1] == 'k')) {  // VK<hex>
+        char* end = nullptr;
+        long v = std::strtol(name.c_str() + 2, &end, 16);
+        if (end && !*end && v > 0 && v < 256) return int(v);
+    }
     return -1;
 }
 int pad_code(const std::string& name) {
@@ -102,6 +113,20 @@ void set_defaults() {
 struct Init {
     Init() { set_defaults(); }
 } g_init;
+
+uint32_t pad_state();
+
+std::string name_of(bool pad, int code) {
+    if (!pad && code < 128 && std::isalnum(code)) return std::string(1, char(code));
+    for (const Name& n : kKeys)
+        if (!pad && n.code == code) return n.name;
+    for (const Name& n : kPad)
+        if (pad && n.code == code) return n.name;
+    if (pad) return "?";
+    char b[8];
+    std::snprintf(b, sizeof b, "VK%02X", code);
+    return b;
+}
 
 uint32_t pad_state() {
 #ifdef _WIN32
@@ -183,17 +208,31 @@ std::string to_text() {
         for (int a = 0; a < kActionCount; ++a) {
             out += std::string(kind ? "pad." : "key.") + kActionNames[a] + " =";
             const auto& codes = (kind ? g_pad_map : g_key_map)[a];
-            for (size_t i = 0; i < codes.size(); ++i) {
-                std::string name;
-                if (!kind && codes[i] < 128 && std::isalnum(codes[i])) name = std::string(1, char(codes[i]));
-                for (const Name& n : kind ? std::vector<Name>(std::begin(kPad), std::end(kPad)) : std::vector<Name>(std::begin(kKeys), std::end(kKeys)))
-                    if (name.empty() && n.code == codes[i]) name = n.name;
-                out += (i ? ", " : " ") + name;
-            }
+            for (size_t i = 0; i < codes.size(); ++i) out += (i ? ", " : " ") + name_of(kind != 0, codes[i]);
             out += "\n";
         }
     return out;
 }
+
+std::vector<int> bindings(bool pad, int action) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (action < 0 || action >= kActionCount) return {};
+    return (pad ? g_pad_map : g_key_map)[size_t(action)];
+}
+
+void set_bindings(bool pad, int action, const std::vector<int>& codes) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (action >= 0 && action < kActionCount) (pad ? g_pad_map : g_key_map)[size_t(action)] = codes;
+}
+
+std::string code_name(bool pad, int code) { return name_of(pad, code); }
+
+void reset_defaults() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    set_defaults();
+}
+
+uint32_t pad_buttons() { return pad_state(); }
 
 void key(int code, bool down) {
     if (code == 0xA0 || code == 0xA1) code = 0x10;

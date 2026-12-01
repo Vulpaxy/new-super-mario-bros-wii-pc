@@ -90,6 +90,28 @@ namespace {
 
 HWND g_hwnd = nullptr;
 
+bool g_fullscreen = false;
+WINDOWPLACEMENT g_placement{sizeof(WINDOWPLACEMENT)};
+
+// Borderless over the whole monitor, or back to the window it was.
+void toggle_fullscreen(HWND h) {
+    const LONG_PTR style = GetWindowLongPtrA(h, GWL_STYLE);
+    if (!g_fullscreen) {
+        MONITORINFO mi{sizeof mi};
+        if (!GetWindowPlacement(h, &g_placement) || !GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mi)) return;
+        SetWindowLongPtrA(h, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+        SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        g_fullscreen = true;
+    } else {
+        SetWindowLongPtrA(h, GWL_STYLE, (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
+        SetWindowPlacement(h, &g_placement);
+        SetWindowPos(h, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        g_fullscreen = false;
+    }
+    InvalidateRect(h, nullptr, TRUE);
+}
+
 LRESULT CALLBACK window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CLOSE:
@@ -98,6 +120,14 @@ LRESULT CALLBACK window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
+        if (wp == VK_F11 || (msg == WM_SYSKEYDOWN && wp == VK_RETURN)) {  // F11 or Alt+Enter: full screen
+            if (!(lp & 0x40000000)) toggle_fullscreen(h);
+            return 0;
+        }
+        if (wp == VK_ESCAPE && g_fullscreen) {
+            toggle_fullscreen(h);
+            return 0;
+        }
         if (wp == VK_ESCAPE) g_closed = true;
         input::key(int(wp), true);
         return 0;
@@ -122,7 +152,16 @@ LRESULT CALLBACK window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             bi.bmiHeader.biCompression = BI_RGB;
             RECT r;
             GetClientRect(h, &r);
-            StretchDIBits(dc, 0, 0, r.right, r.bottom, 0, 0, g_width, g_height, g_rgb.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+            // The picture at 4:3, centred, with black bars where the window is wider or taller.
+            int w = r.right, ht = r.bottom;
+            if (w * 3 > ht * 4) w = ht * 4 / 3;
+            else ht = w * 3 / 4;
+            const int x = (r.right - w) / 2, y = (r.bottom - ht) / 2;
+            if (x > 0) PatBlt(dc, 0, 0, x, r.bottom, BLACKNESS), PatBlt(dc, x + w, 0, r.right - x - w, r.bottom, BLACKNESS);
+            if (y > 0) PatBlt(dc, 0, 0, r.right, y, BLACKNESS), PatBlt(dc, 0, y + ht, r.right, r.bottom - y - ht, BLACKNESS);
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, nullptr);
+            StretchDIBits(dc, x, y, w, ht, 0, 0, g_width, g_height, g_rgb.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
         }
         EndPaint(h, &ps);
         return 0;
@@ -133,7 +172,13 @@ LRESULT CALLBACK window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
+// NSMBW_WINDOW: the window's size, "1" (640x480), "2", "3", or "fullscreen".
 bool open(const char* title, int width, int height) {
+    SetProcessDPIAware();
+    const char* size = std::getenv("NSMBW_WINDOW");
+    const bool full = size && std::string(size) == "fullscreen";
+    const int scale = size && std::atoi(size) >= 1 && std::atoi(size) <= 4 ? std::atoi(size) : 1;
+    width = 640 * scale, height = 480 * scale;  // 4:3, as a TV shows the picture
     WNDCLASSA wc{};
     wc.lpfnWndProc = window_proc;
     wc.hInstance = GetModuleHandleA(nullptr);
@@ -146,6 +191,7 @@ bool open(const char* title, int width, int height) {
                            r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
     if (!g_hwnd) return false;
     ShowWindow(g_hwnd, SW_SHOW);
+    if (full) toggle_fullscreen(g_hwnd);
     return true;
 }
 

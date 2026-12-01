@@ -8,6 +8,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace input {
 
@@ -47,6 +48,15 @@ struct Remote {
 // The current state of the remote on `chan` (only channel 0 is connected).
 Remote poll(int chan);
 bool connected(int chan);
+
+// For the launcher: the codes bound to an action (keyboard virtual-key codes, or
+// gamepad bits as in the controls file), changing them, and their names.
+std::vector<int> bindings(bool pad, int action);
+void set_bindings(bool pad, int action, const std::vector<int>& codes);
+std::string code_name(bool pad, int code);
+void reset_defaults();
+// Buttons held on any connected gamepad right now (the bits of the pad.* names).
+uint32_t pad_buttons();
 
 // For unattended tests: "A@20,Jump@31.5" taps that action at those seconds from now.
 void set_autopress(const std::string& spec);
