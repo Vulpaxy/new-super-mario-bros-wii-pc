@@ -33,6 +33,7 @@ enum : int {
     kIdFps = 400,
     kIdQuality,
     kIdWindow,
+    kIdRenderer,
     kIdReset,
     kIdSave,
     kIdPlay,
@@ -41,7 +42,7 @@ enum : int {
     kTimerPad = 1,
 };
 
-HWND g_main, g_folder, g_hint, g_key[input::kActionCount], g_pad[input::kActionCount], g_fps, g_quality, g_window;
+HWND g_main, g_folder, g_hint, g_key[input::kActionCount], g_pad[input::kActionCount], g_fps, g_quality, g_window, g_renderer;
 HFONT g_font;
 double g_scale = 1;
 fs::path g_exe_dir, g_game;
@@ -85,6 +86,7 @@ std::string read_setting(const std::string& key, const std::string& fallback) {
 const char* const kFps[] = {"30", "60"};
 const char* const kQuality[] = {"auto", "high", "low"};
 const char* const kWindow[] = {"1", "2", "3", "fullscreen"};
+const char* const kRenderer[] = {"gl", "cpu"};
 
 int index_of(const char* const* list, int n, const std::string& v, int fallback) {
     for (int i = 0; i < n; ++i)
@@ -124,7 +126,8 @@ bool save() {
     s << "game=" << g_game.string() << "\n"
       << "fps=" << kFps[combo(g_fps)] << "\n"
       << "quality=" << kQuality[combo(g_quality)] << "\n"
-      << "window=" << kWindow[combo(g_window)] << "\n";
+      << "window=" << kWindow[combo(g_window)] << "\n"
+      << "renderer=" << kRenderer[combo(g_renderer)] << "\n";
     if (g_game.empty()) return false;
     std::ofstream c(controls_path());
     c << input::to_text();
@@ -189,6 +192,7 @@ void play() {
     SetEnvironmentVariableA("NSMBW_FPS", kFps[combo(g_fps)]);
     SetEnvironmentVariableA("NSMBW_QUALITY", kQuality[combo(g_quality)]);
     SetEnvironmentVariableA("NSMBW_WINDOW", kWindow[combo(g_window)]);
+    SetEnvironmentVariableA("NSMBW_RENDERER", kRenderer[combo(g_renderer)]);
     std::string cmd = "\"" + exe.string() + "\" \"" + g_game.string() + "\" --controls \"" + controls_path().string() + "\"";
     STARTUPINFOA si{sizeof si};
     PROCESS_INFORMATION pi{};
@@ -239,11 +243,14 @@ void build() {
     make("STATIC", "Window:", 0, 386, y + 34, 52, 20, 0);
     g_window = make_combo(440, y + 30, 88, kIdWindow, {"640x480", "1280x960", "1920x1440", "Full screen"},
                           index_of(kWindow, 4, read_setting("window", "1"), 0));
-    make("STATIC", "Auto resolution draws at half resolution only while the game would lag. F11 switches to full screen.",
-         0, 12, y + 62, 516, 20, 0);
-    make("BUTTON", "Reset controls", BS_PUSHBUTTON | WS_TABSTOP, 12, y + 94, 120, 30, kIdReset);
-    make("BUTTON", "Save", BS_PUSHBUTTON | WS_TABSTOP, 316, y + 94, 100, 30, kIdSave);
-    make("BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 428, y + 94, 100, 30, kIdPlay);
+    make("STATIC", "Drawing:", 0, 12, y + 66, 80, 20, 0);
+    g_renderer = make_combo(96, y + 62, 278, kIdRenderer, {"Graphics chip (fast)", "CPU (if the picture looks wrong)"},
+                            index_of(kRenderer, 2, read_setting("renderer", "gl"), 0));
+    make("STATIC", "Auto resolution (CPU drawing) goes to half resolution only while the game would lag. F11: full screen.",
+         0, 12, y + 94, 516, 20, 0);
+    make("BUTTON", "Reset controls", BS_PUSHBUTTON | WS_TABSTOP, 12, y + 124, 120, 30, kIdReset);
+    make("BUTTON", "Save", BS_PUSHBUTTON | WS_TABSTOP, 316, y + 124, 100, 30, kIdSave);
+    make("BUTTON", "Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 428, y + 124, 100, 30, kIdPlay);
 }
 
 LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -331,7 +338,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     RegisterClassA(&wc);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT r{0, 0, S(540), S(72 + input::kActionCount * 28 + 136)};
+    RECT r{0, 0, S(540), S(72 + input::kActionCount * 28 + 166)};
     AdjustWindowRect(&r, style, FALSE);
     g_main = CreateWindowA("nsmbw-launcher", "NSMBW PC - Launcher", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
                            r.bottom - r.top, nullptr, nullptr, inst, nullptr);

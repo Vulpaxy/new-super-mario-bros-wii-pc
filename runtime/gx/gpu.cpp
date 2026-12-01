@@ -1,5 +1,7 @@
 #include "gpu.h"
 
+#include "gl_renderer.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -157,6 +159,7 @@ struct Stage {
     int chan;  // 0, 1, or -1 for zero
     int texcoord;
     const Gpu::Texture* tex;  // nullptr: no texture (reads as white)
+    int map;
     std::shared_ptr<const Gpu::Texture> hold;  // keeps it alive until filled
     float ssize, tsize;
     int wrap_s, wrap_t;
@@ -172,6 +175,7 @@ struct Stage {
 struct IndLookup {
     const Gpu::Texture* tex = nullptr;
     std::shared_ptr<const Gpu::Texture> hold;
+    int map = 0;
     int coord = 0, shift_s = 0, shift_t = 0;
     float ssize = 1, tsize = 1;
     int wrap_s = 0, wrap_t = 0;
@@ -309,6 +313,8 @@ struct Gpu::State {
     std::vector<Tri> tris;
     std::unique_ptr<Pool> pool;
     std::vector<Vtx> verts;
+    std::vector<GlVertex> glv;
+    GlTev gltev;
 };
 
 Gpu::Gpu() : tmem_(1u << 20), color_(size_t(kEfbWidth) * kEfbHeight, Rgba{0, 0, 0, 0}),
@@ -577,6 +583,11 @@ void Gpu::draw(uint8_t op, const uint8_t* data, uint32_t count) {
     prepare();
     s.verts.resize(count);
     for (uint32_t i = 0; i < count; ++i) decode_vertex(data + size_t(i) * vsize, vat, s.verts[i]);
+    if (gl()) {
+        draw_gl(prim);
+        s.batch.clear(), s.cur = nullptr;
+        return;
+    }
     const std::vector<Vtx>& v = s.verts;
     switch (prim) {
     case 0: case 1:  // quads
@@ -967,6 +978,7 @@ void Gpu::prepare() {
         }
         g.tex_swapped = !(g.tex_swap[0] == 0 && g.tex_swap[1] == 1 && g.tex_swap[2] == 2 && g.tex_swap[3] == 3);
         g.tex = nullptr, g.hold.reset();
+        g.map = map;
         if (bits(tref, 6, 1)) {
             g.hold = texture(map);
             g.tex = g.hold.get();
@@ -986,6 +998,7 @@ void Gpu::prepare() {
         IndLookup& l = s.ind[n];
         const int map = int(bits(bp_[0x27], 6 * n, 3));
         l.coord = int(bits(bp_[0x27], 6 * n + 3, 3));
+        l.map = map;
         const uint32_t ss = bp_[0x25 + n / 2] >> ((n & 1) ? 8 : 0);
         l.shift_s = int(bits(ss, 0, 4)), l.shift_t = int(bits(ss, 4, 4));
         l.hold = texture(map);
@@ -1507,6 +1520,10 @@ void Gpu::clear_efb(int x0, int y0, int w, int h) {
     const bool rgb = bp_[0x41] & 8, alpha = bp_[0x41] & 0x10, z = bp_[0x40] & 0x10;
     const Rgba c = {uint8_t(bp_[0x4F]), uint8_t(bp_[0x50] >> 8), uint8_t(bp_[0x50]), uint8_t(bp_[0x4F] >> 8)};
     const uint32_t zv = bp_[0x51] & 0xFFFFFF;
+    if (gl()) {
+        gl_->clear(x0, y0, std::min(w, kEfbWidth - x0), std::min(h, kEfbHeight - y0), c, zv, rgb, alpha, z);
+        return;
+    }
     if (rgb && alpha) {  // the usual case: whole rows at once
         const int x1 = std::min(kEfbWidth, x0 + w);
         for (int y = y0; y < y0 + h && y < kEfbHeight; ++y) {
@@ -1540,6 +1557,11 @@ void Gpu::efb_copy(uint32_t trigger) {
             if (on_xfb_copy) on_xfb_copy(dest, last_xfb_info_[0], last_xfb_info_[1], last_xfb_info_[2]);
         }
         return;
+    }
+    if (gl()) {  // the pixels are on the graphics chip
+        const int rx = std::min(x0, kEfbWidth), ry = std::min(y0, kEfbHeight);
+        const int rw = std::min(w, kEfbWidth - rx), rh = std::min(h, kEfbHeight - ry);
+        if (rw > 0 && rh > 0) gl_->read(rx, ry, rw, rh, &color_[size_t(ry) * kEfbWidth + size_t(rx)], kEfbWidth);
     }
     if (half_) {  // spread each drawn pixel over its 2x2 block
         for (int y = y0 & ~1; y < std::min(kEfbHeight, y0 + h); y += 2)
@@ -1685,6 +1707,10 @@ void Gpu::choose_quality() {
     const int setting = quality_setting();
     const double ms = double(fill_us_) / 1000.0;
     fill_us_ = 0;
+    if (gl_) {  // the graphics chip draws every pixel
+        half_ = false;
+        return;
+    }
     if (setting) {
         half_ = setting == 2;
         return;
@@ -1700,6 +1726,167 @@ void Gpu::choose_quality() {
         fill_avg_ms_ = half_ ? fill_avg_ms_ / 4 : fill_avg_ms_ * 4;  // expected cost in the new quality
         std::fprintf(stderr, "[gx] quality: %s\n", half_ ? "low (drawing can't keep up)" : "high");
     }
+}
+
+GlRenderer* Gpu::gl() {
+    if (!gl_tried_) {
+        gl_tried_ = true;
+        // NSMBW_RENDERER=cpu draws on the CPU; otherwise the graphics chip when it can.
+        const char* e = std::getenv("NSMBW_RENDERER");
+        if (!(e && (std::strcmp(e, "cpu") == 0 || std::strcmp(e, "software") == 0))) {
+            std::string error;
+            gl_ = GlRenderer::create(error);
+            if (gl_) std::fprintf(stderr, "[gx] drawing on the graphics chip: %s\n", gl_->description().c_str());
+            else std::fprintf(stderr, "[gx] can't draw on the graphics chip (%s): drawing on the CPU\n", error.c_str());
+        }
+        gl_thread_ = std::this_thread::get_id();
+    }
+    if (gl_ && gl_thread_ != std::this_thread::get_id()) {
+        gl_->acquire();
+        gl_thread_ = std::this_thread::get_id();
+    }
+    return gl_.get();
+}
+
+void Gpu::release_thread() {
+    if (gl_) gl_->release();
+    gl_thread_ = std::thread::id();
+}
+
+std::string Gpu::renderer() const { return gl_ ? "graphics chip: " + gl_->description() : "CPU"; }
+
+Rgba Gpu::efb_pixel(int x, int y) {
+    if (gl()) {
+        Rgba c{};
+        gl_->read(x, y, 1, 1, &c, 1);
+        return c;
+    }
+    return color_[size_t(y) * kEfbWidth + size_t(x)];
+}
+
+// One draw on the graphics chip: the vertices as OpenGL clip space (the viewport,
+// the EFB offset and the depth range folded in), and the draw's settings.
+void Gpu::draw_gl(int prim) {
+    State& st = *st_;
+    const DrawState& s = *st.cur;
+    const std::vector<Vtx>& v = st.verts;
+    const float wd = as_float(xr(0x1A)), ht = as_float(xr(0x1B)), zr = as_float(xr(0x1C));
+    const float xo = as_float(xr(0x1D)) - s.offx, yo = as_float(xr(0x1E)) - s.offy, fz = as_float(xr(0x1F));
+    std::vector<GlVertex>& out = st.glv;
+    out.clear();
+    auto put = [&](const Vtx& a, float px, float py) {
+        GlVertex o;
+        const float w = a.clip[3];
+        const float sx = a.clip[0] * wd + (xo + px) * w, sy = a.clip[1] * ht + (yo + py) * w;
+        const float sz = fz * w + zr * a.clip[2];
+        o.pos[0] = 2.0f * sx / float(kEfbWidth) - w;
+        o.pos[1] = 2.0f * sy / float(kEfbHeight) - w;
+        o.pos[2] = 2.0f * sz / 16777215.0f - w;
+        o.pos[3] = w;
+        o.near_ = a.clip[2] + a.clip[3];
+        std::memcpy(o.col, a.attr, sizeof o.col);
+        std::memcpy(o.tc, a.attr + 8, sizeof o.tc);
+        out.push_back(o);
+    };
+    auto tri = [&](const Vtx& a, const Vtx& b, const Vtx& c) { put(a, 0, 0), put(b, 0, 0), put(c, 0, 0); };
+    auto screen = [&](const Vtx& a, float& x, float& y) {
+        if (!(a.clip[3] > 0)) return false;
+        x = a.clip[0] / a.clip[3] * wd + xo, y = a.clip[1] / a.clip[3] * ht + yo;
+        return true;
+    };
+    // Lines and points become quads of the size the registers give, in pixels.
+    auto line = [&](const Vtx& a, const Vtx& b) {
+        float ax, ay, bx, by;
+        if (!screen(a, ax, ay) || !screen(b, bx, by)) return;
+        const float width = float(bits(bp_[0x22], 0, 8)) / 6.0f;
+        const float dx = bx - ax, dy = by - ay, len = std::sqrt(dx * dx + dy * dy);
+        if (len == 0) return;
+        const float ox = -dy / len * width / 2, oy = dx / len * width / 2;
+        put(a, ox, oy), put(a, -ox, -oy), put(b, -ox, -oy);
+        put(a, ox, oy), put(b, -ox, -oy), put(b, ox, oy);
+    };
+    auto point = [&](const Vtx& a) {
+        float x, y;
+        if (!screen(a, x, y)) return;
+        const float h = float(bits(bp_[0x22], 8, 8)) / 6.0f / 2;
+        put(a, -h, -h), put(a, h, -h), put(a, h, h);
+        put(a, -h, -h), put(a, h, h), put(a, -h, h);
+    };
+    const uint32_t count = uint32_t(v.size());
+    switch (prim) {
+    case 0: case 1:
+        for (uint32_t i = 0; i + 3 < count; i += 4) tri(v[i], v[i + 1], v[i + 2]), tri(v[i], v[i + 2], v[i + 3]);
+        break;
+    case 2:
+        for (uint32_t i = 0; i + 2 < count; i += 3) tri(v[i], v[i + 1], v[i + 2]);
+        break;
+    case 3:
+        for (uint32_t i = 0; i + 2 < count; ++i)
+            if (i & 1) tri(v[i + 1], v[i], v[i + 2]);
+            else tri(v[i], v[i + 1], v[i + 2]);
+        break;
+    case 4:
+        for (uint32_t i = 1; i + 1 < count; ++i) tri(v[0], v[i], v[i + 1]);
+        break;
+    case 5:
+        for (uint32_t i = 0; i + 1 < count; i += 2) line(v[i], v[i + 1]);
+        break;
+    case 6:
+        for (uint32_t i = 0; i + 1 < count; ++i) line(v[i], v[i + 1]);
+        break;
+    default:
+        for (uint32_t i = 0; i < count; ++i) point(v[i]);
+        break;
+    }
+    if (out.empty()) return;
+    stats_.triangles += out.size() / 3;
+
+    GlFixed f;
+    f.sx0 = s.sx0, f.sy0 = s.sy0, f.sx1 = s.sx1, f.sy1 = s.sy1;
+    f.ztest = s.ztest, f.zwrite = s.zwrite, f.zfunc = s.zfunc;
+    f.cull = prim >= 5 ? 0 : s.cull;
+    if (cull_flip() == 1 && (f.cull == 1 || f.cull == 2)) f.cull = 3 - f.cull;
+    if (cull_flip() == 2) f.cull = 0;
+    f.blend = s.blend, f.efb_alpha = s.efb_alpha, f.dst_alpha = s.dst_alpha;
+
+    GlTev& t = st.gltev;
+    std::memset(&t, 0, sizeof t);
+    std::memcpy(t.bank, s.bank, sizeof t.bank);
+    for (int i = 0; i < s.nstages; ++i) {
+        const Stage& g = s.stage[i];
+        int32_t(*r)[4] = &t.stage[i * GlTev::kStageRows];
+        for (int k = 0; k < 4; ++k) r[0][k] = g.in[k], r[1][k] = g.step[k], r[2][k] = g.ain[k], r[6][k] = g.ras_swap[k], r[7][k] = g.tex_swap[k];
+        r[3][0] = g.cbias_v, r[3][1] = g.csub, r[3][2] = g.cshift, r[3][3] = g.cclamp;
+        r[4][0] = g.abias_v, r[4][1] = g.asub, r[4][2] = g.ashift, r[4][3] = g.aclamp;
+        r[5][0] = g.cdest, r[5][1] = g.adest, r[5][2] = g.chan < 0 ? 2 : g.chan, r[5][3] = g.texcoord;
+        r[8][0] = g.tex ? g.map : -1, r[8][1] = g.wrap_s, r[8][2] = g.wrap_t, r[8][3] = g.linear;
+        r[9][0] = g.cbias == 3, r[9][1] = g.abias == 3, r[9][2] = g.ind_addprev, r[9][3] = g.bump;
+        if (g.tex) f.tex[g.map] = g.tex;
+        t.ind[i][0] = g.ind_on, t.ind[i][1] = g.ind_bt, t.ind[i][2] = g.ind_fmt, t.ind[i][3] = g.ind_bias;
+        t.ind2[i][0] = g.ind_bs, t.ind2[i][1] = g.ind_mid, t.ind2[i][2] = g.ind_sw, t.ind2[i][3] = g.ind_tw;
+    }
+    for (int c = 0; c < 8; ++c)
+        t.csize[c][0] = float(bits(bp_[0x30 + 2 * c], 0, 16) + 1), t.csize[c][1] = float(bits(bp_[0x31 + 2 * c], 0, 16) + 1);
+    const uint32_t af = s.alpha_func;
+    t.misc0[0] = s.nstages, t.misc0[1] = int(bits(af, 0, 8)), t.misc0[2] = int(bits(af, 8, 8)), t.misc0[3] = int(bits(af, 16, 3));
+    t.misc1[0] = int(bits(af, 19, 3)), t.misc1[1] = int(bits(af, 22, 2));
+    t.misc1[2] = (s.dst_alpha & 0x100) != 0, t.misc1[3] = int(s.dst_alpha & 0xFF);
+    t.misc2[0] = s.any_ind, t.misc2[1] = s.nind;
+    for (int n = 0; n < s.nind; ++n) {
+        const IndLookup& l = s.ind[n];
+        t.ind_map[n][0] = l.tex ? l.map : -1, t.ind_map[n][1] = l.coord, t.ind_map[n][2] = l.shift_s, t.ind_map[n][3] = l.shift_t;
+        t.ind_map2[n][0] = l.wrap_s, t.ind_map2[n][1] = l.wrap_t, t.ind_map2[n][2] = l.linear;
+        if (l.tex) f.tex[l.map] = l.tex;
+    }
+    for (int m = 0; m < 3; ++m)
+        for (int k = 0; k < 3; ++k) {
+            t.ind_mtx[2 * m][k] = s.ind_mtx[m][k], t.ind_mtx[2 * m + 1][k] = s.ind_mtx[m][3 + k];
+            t.ind_mtx[2 * m][3] = t.ind_mtx[2 * m + 1][3] = s.ind_shift[m];
+        }
+    t.fog_i[0] = s.fog_sel, t.fog_i[1] = s.fog_ortho, t.fog_i[2] = s.fog_bmag, t.fog_i[3] = s.fog_bshift;
+    t.fog_f[0] = s.fog_a, t.fog_f[1] = s.fog_c;
+    for (int k = 0; k < 3; ++k) t.fog_col[k] = s.fog_col[k];
+    gl_->draw(t, f, out.data(), out.size());
 }
 
 std::string Gpu::summary() const {
