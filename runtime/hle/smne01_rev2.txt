@@ -13,5 +13,6 @@
 801ED3B0 KPADReadEx
 801E0F40 WPADProbe
 801E1060 WPADSetConnectCallback
+801E12C0 WPADGetInfoAsync
 # The OS scheduler's idle loop (inside 801B4EA0): wait for an interrupt instead of spinning.
 801B4FF0 IdleLoop

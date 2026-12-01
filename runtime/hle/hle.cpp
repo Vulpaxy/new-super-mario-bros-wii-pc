@@ -153,6 +153,13 @@ struct RemoteMemory {
 RemoteMemory g_remote[4];
 uint32_t g_connect_callback[4] = {};
 bool g_connect_sent[4] = {};
+// Callbacks of asynchronous requests, answered at the game's next controller read
+// (calling them from inside the request could run before the game marks it pending).
+struct PendingCallback {
+    uint32_t fn, chan;
+    int32_t result;
+};
+std::vector<PendingCallback> g_pending;
 
 // Calls a guest function, keeping the registers our caller expects us to keep.
 void call_guest(Context& c, uint32_t fn, uint32_t a0, uint32_t a1) {
@@ -211,6 +218,11 @@ int32_t kpad_read_common(Context& c, uint32_t err_ptr) {
         return 0;
     }
     announce_connection(c);
+    if (!g_pending.empty()) {
+        std::vector<PendingCallback> now;
+        now.swap(g_pending);
+        for (const PendingCallback& p : now) call_guest(c, p.fn, p.chan, uint32_t(p.result));
+    }
     if (err_ptr) write32(c, err_ptr, uint32_t(kWpadErrNone));
     if (!len || !buf) return 0;
     write_kpad_status(c, chan, buf);
@@ -248,6 +260,33 @@ bool wpad_set_connect_callback(Context& c) {
     return true;
 }
 
+// s32 WPADGetInfoAsync(s32 chan, WPADInfo* info, WPADCallback cb): the remote's
+// status (the game asks before building the player entry screen). Full battery,
+// LED 1 lit, nothing plugged in, pointer and speaker off.
+bool wpad_get_info_async(Context& c) {
+    const int32_t chan = int32_t(c.gpr[3]);
+    const uint32_t info = c.gpr[4], cb = c.gpr[5];
+    if (chan < 0 || chan > 3 || !input::connected(chan)) {
+        c.gpr[3] = uint32_t(kWpadErrNoController);
+        return true;
+    }
+    if (info) {
+        for (uint32_t i = 0; i < 0x18; i += 4) write32(c, info + i, 0);  // dpd, speaker, attach, low battery, near empty
+        write8(c, info + 0x14, 4);                    // battery level (0-4)
+        write8(c, info + 0x15, uint8_t(1u << chan));  // LEDs
+    }
+    static bool logged = false;
+    if (!logged) logged = true, std::fprintf(stderr, "[input] remote %d status requested (callback %08X)\n", chan, cb);
+    if (cb) g_pending.push_back({cb, uint32_t(chan), kWpadErrNone});
+    c.gpr[3] = uint32_t(kWpadErrNone);
+    return true;
+}
+// s32 WPADGetInfo(s32 chan, WPADInfo* info): the same, at once.
+bool wpad_get_info(Context& c) {
+    c.gpr[5] = 0;
+    return wpad_get_info_async(c);
+}
+
 // Cache maintenance has no meaning on PC.
 bool no_op(Context&) { return true; }
 
@@ -265,6 +304,8 @@ const std::unordered_map<std::string, Handler>& handlers_by_name() {
         {"KPADReadEx", kpad_read_ex},
         {"WPADProbe", wpad_probe},
         {"WPADSetConnectCallback", wpad_set_connect_callback},
+        {"WPADGetInfoAsync", wpad_get_info_async},
+        {"WPADGetInfo", wpad_get_info},
         {"OSSaveContext", hle_os_save_context},
         {"OSLoadContext", hle_os_load_context},
     };
