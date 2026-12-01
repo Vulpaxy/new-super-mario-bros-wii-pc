@@ -109,6 +109,12 @@ std::set<uint32_t> code_pointers_in_data(const Dol& dol) {
     return out;
 }
 
+std::string hexaddr(uint32_t a) {
+    char b[16];
+    std::snprintf(b, sizeof b, "0x%08Xu", a);
+    return b;
+}
+
 std::string fn_name(uint32_t a) {
     char b[16];
     std::snprintf(b, sizeof b, "f_%08X", a);
@@ -230,7 +236,7 @@ int main(int argc, char** argv) {
 
             if (!fn.name.empty()) o << "// " << fn.name << "\n";
             o << "void " << fn_name(fn.start)
-              << "(ppc::Context& ctx) {\n    auto& r = ctx.gpr;\n    auto& f = ctx.fpr;\n    (void)r; (void)f;\n"
+              << "(ppc::Context& ctx) {\n    auto& r = ctx.gpr;\n    auto& f = ctx.fpr;\n    (void)r; (void)f;\n    PPC_TRACE(" << hexaddr(fn.start) << ");\n"
               << body.str() << "}\n\n";
         }
     }

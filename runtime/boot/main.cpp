@@ -1,11 +1,18 @@
 // nsmbw: boots the recompiled game.
 //
-//   nsmbw <extracted game folder>
+//   nsmbw <extracted game folder> [--watchdog <seconds>]
+//
+// --watchdog N: after N seconds, print the most recently entered functions, the
+// most-called functions and the most-polled hardware registers, then exit.
+// Function tracing needs a build with -DNSMBW_TRACE=ON.
 //
 // This first version sets up memory the way the Wii's boot process leaves it,
 // loads main.dol, jumps to the entry point, and logs where execution stops
 // (unknown indirect call, untranslated instruction, hardware access) so the
 // runtime can be filled in step by step.
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -14,9 +21,12 @@
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "dol_loader.h"
+#include "mmio.h"
 #include "ppc_context.h"
 
 namespace fs = std::filesystem;
@@ -29,8 +39,41 @@ std::vector<uint8_t> g_scratch(0x10000);  // backing for unknown/MMIO addresses
 uint64_t g_indirect_calls = 0;
 const auto g_start = std::chrono::steady_clock::now();
 
+// --- Tracing (only fed when built with PPC_ENABLE_TRACE) ---------------------
+std::array<std::atomic<uint32_t>, 256> g_recent{};
+std::atomic<uint32_t> g_recent_pos{0};
+std::unordered_map<uint32_t, uint64_t> g_calls;  // written by the game thread only
+std::atomic<uint64_t> g_total_calls{0};
+
+void report(const char* why) {
+    std::fprintf(stderr, "\n=== %s\n", why);
+    uint32_t pos = g_recent_pos.load();
+    if (g_total_calls.load()) {
+        std::fprintf(stderr, "last functions entered (oldest first):\n ");
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t a = g_recent[(pos - 64 + i) & 255].load();
+            if (a) std::fprintf(stderr, " %08X", a);
+        }
+        std::vector<std::pair<uint64_t, uint32_t>> top;
+        for (auto& [a, n] : g_calls) top.push_back({n, a});
+        std::sort(top.rbegin(), top.rend());
+        std::fprintf(stderr, "\nmost-called functions (of %llu calls):\n", (unsigned long long)g_total_calls.load());
+        for (size_t i = 0; i < top.size() && i < 20; ++i)
+            std::fprintf(stderr, "  %08X  %llu\n", top[i].second, (unsigned long long)top[i].first);
+    } else {
+        std::fprintf(stderr, "(function trace off: build with -DNSMBW_TRACE=ON)\n");
+    }
+    auto regs = hw::stats();
+    std::sort(regs.begin(), regs.end(), [](auto& x, auto& y) { return x.second.reads + x.second.writes > y.second.reads + y.second.writes; });
+    std::fprintf(stderr, "hardware registers (most used first):\n");
+    for (size_t i = 0; i < regs.size() && i < 24; ++i)
+        std::fprintf(stderr, "  %08X  reads %-10llu writes %-8llu last %08X\n", regs[i].first,
+                     (unsigned long long)regs[i].second.reads, (unsigned long long)regs[i].second.writes,
+                     regs[i].second.last_value);
+}
+
 [[noreturn]] void stop(ppc::Context& ctx, const char* why) {
-    std::fprintf(stderr, "\n=== stopped: %s\n", why);
+    report(why);
     std::fprintf(stderr, "lr=%08X ctr=%08X cr=%08X sp(r1)=%08X\n", ctx.lr, ctx.ctr, ctx.cr, ctx.gpr[1]);
     for (int i = 0; i < 32; i += 4)
         std::fprintf(stderr, "r%-2d %08X  r%-2d %08X  r%-2d %08X  r%-2d %08X\n", i, ctx.gpr[i], i + 1, ctx.gpr[i + 1],
@@ -94,6 +137,15 @@ uint8_t* translate_slow(Context& ctx, uint32_t ea) {
     return g_scratch.data() + (ea & 0xFFFC);
 }
 
+uint32_t mmio_read(Context&, uint32_t ea, int size) { return hw::read(ea, size); }
+void mmio_write(Context&, uint32_t ea, uint32_t value, int size) { hw::write(ea, value, size); }
+
+void trace_enter(Context&, uint32_t addr) {
+    g_recent[g_recent_pos.fetch_add(1) & 255].store(addr);
+    ++g_calls[addr];
+    g_total_calls.fetch_add(1, std::memory_order_relaxed);
+}
+
 uint32_t read_spr(Context&, uint32_t spr) { return g_sprs[spr]; }
 void write_spr(Context&, uint32_t spr, uint32_t value) { g_sprs[spr] = value; }
 
@@ -107,11 +159,18 @@ uint32_t read_timebase(Context&, int upper) {
 }  // namespace ppc
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: nsmbw <extracted game folder>\n");
+    std::vector<std::string> pos;
+    int watchdog = 0;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--watchdog" && i + 1 < argc) watchdog = std::atoi(argv[++i]);
+        else pos.push_back(a);
+    }
+    if (pos.size() != 1) {
+        std::fprintf(stderr, "usage: nsmbw <extracted game folder> [--watchdog <seconds>]\n");
         return 2;
     }
-    fs::path game = argv[1];
+    fs::path game = pos[0];
     if (!fs::exists(game / "sys" / "main.dol") && fs::exists(game / "DATA" / "sys" / "main.dol")) game /= "DATA";
 
     std::vector<uint8_t> mem1(ppc::kMem1Size), mem2(ppc::kMem2Size);
@@ -130,6 +189,14 @@ int main(int argc, char** argv) {
     ctx.gpr[1] = 0x816FFFF0;  // provisional stack until the game sets its own
     std::fprintf(stderr, "booting %s at %08X (%u recompiled functions)\n", game.string().c_str(), entry,
                  ppc::kFunctionCount);
+    if (watchdog > 0) {
+        std::thread([watchdog] {
+            std::this_thread::sleep_for(std::chrono::seconds(watchdog));
+            report("watchdog: still running, snapshot follows");
+            std::fflush(stderr);
+            std::_Exit(3);
+        }).detach();
+    }
     ppc::call_indirect(ctx, entry);
     std::fprintf(stderr, "entry point returned\n");
     return 0;

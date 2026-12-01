@@ -32,6 +32,21 @@ uint32_t read_spr(Context& ctx, uint32_t spr);               // hardware SPRs (H
 void write_spr(Context& ctx, uint32_t spr, uint32_t value);
 uint32_t read_timebase(Context& ctx, int upper);
 
+// Hardware registers (0xCC000000 / 0xCD000000 and their cached mirrors).
+uint32_t mmio_read(Context& ctx, uint32_t ea, int size);
+void mmio_write(Context& ctx, uint32_t ea, uint32_t value, int size);
+inline bool is_mmio(uint32_t ea) {
+    uint32_t top = ea >> 24;
+    return top == 0xCC || top == 0xCD || top == 0x0C || top == 0x0D;
+}
+
+#ifdef PPC_ENABLE_TRACE
+void trace_enter(Context& ctx, uint32_t addr);
+#define PPC_TRACE(addr) ::ppc::trace_enter(ctx, addr)
+#else
+#define PPC_TRACE(addr) ((void)0)
+#endif
+
 using Function = void (*)(Context&);
 struct FunctionEntry {
     uint32_t address;
@@ -53,24 +68,34 @@ inline uint32_t bswap32(uint32_t v) {
 }
 inline uint16_t bswap16(uint16_t v) { return static_cast<uint16_t>((v >> 8) | (v << 8)); }
 
-inline uint8_t read8(Context& c, uint32_t ea) { return *host(c, ea); }
+inline uint8_t read8(Context& c, uint32_t ea) {
+    if (is_mmio(ea)) return uint8_t(mmio_read(c, ea, 1));
+    return *host(c, ea);
+}
 inline uint16_t read16(Context& c, uint32_t ea) {
+    if (is_mmio(ea)) return uint16_t(mmio_read(c, ea, 2));
     uint16_t v;
     std::memcpy(&v, host(c, ea), 2);
     return bswap16(v);
 }
 inline uint32_t read32(Context& c, uint32_t ea) {
+    if (is_mmio(ea)) return mmio_read(c, ea, 4);
     uint32_t v;
     std::memcpy(&v, host(c, ea), 4);
     return bswap32(v);
 }
 inline uint64_t read64(Context& c, uint32_t ea) { return (uint64_t(read32(c, ea)) << 32) | read32(c, ea + 4); }
-inline void write8(Context& c, uint32_t ea, uint8_t v) { *host(c, ea) = v; }
+inline void write8(Context& c, uint32_t ea, uint8_t v) {
+    if (is_mmio(ea)) return mmio_write(c, ea, v, 1);
+    *host(c, ea) = v;
+}
 inline void write16(Context& c, uint32_t ea, uint16_t v) {
+    if (is_mmio(ea)) return mmio_write(c, ea, v, 2);
     v = bswap16(v);
     std::memcpy(host(c, ea), &v, 2);
 }
 inline void write32(Context& c, uint32_t ea, uint32_t v) {
+    if (is_mmio(ea)) return mmio_write(c, ea, v, 4);
     v = bswap32(v);
     std::memcpy(host(c, ea), &v, 4);
 }

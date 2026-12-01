@@ -2,11 +2,15 @@
 #   cmake -S . -B build -DNSMBW_GENERATED_DIR=<nsmbw-recomp output folder>
 # The generated code comes from the user's own game and is never committed.
 set(NSMBW_GENERATED_DIR "" CACHE PATH "Folder written by nsmbw-recomp")
+option(NSMBW_TRACE "Record every recompiled function call (slower; for debugging)" OFF)
 
 if(NSMBW_GENERATED_DIR)
   file(GLOB NSMBW_GENERATED_SOURCES CONFIGURE_DEPENDS "${NSMBW_GENERATED_DIR}/*.cpp")
-  add_executable(nsmbw boot/main.cpp cpu/dol_loader.cpp ${NSMBW_GENERATED_SOURCES})
-  target_include_directories(nsmbw PRIVATE cpu "${NSMBW_GENERATED_DIR}")
+  add_executable(nsmbw boot/main.cpp cpu/dol_loader.cpp hw/mmio.cpp ${NSMBW_GENERATED_SOURCES})
+  target_include_directories(nsmbw PRIVATE cpu hw "${NSMBW_GENERATED_DIR}")
+  if(NSMBW_TRACE)
+    target_compile_definitions(nsmbw PRIVATE PPC_ENABLE_TRACE)
+  endif()
   if(MSVC)
     # Generated files are huge: allow many sections, keep optimisation light for build time.
     target_compile_options(nsmbw PRIVATE /bigobj /O1 /w)

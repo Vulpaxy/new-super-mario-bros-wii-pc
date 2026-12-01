@@ -1,0 +1,132 @@
+// Hardware register model for Flipper/Hollywood MMIO (0xCC000000 / 0xCD000000).
+//
+// Registers default to plain storage. A few registers that the game's startup
+// code polls get just enough behaviour to let it continue: reset/busy bits clear
+// themselves, the DSP answers with mail, and position/sample counters advance.
+// Every register's read and write counts are kept for the watchdog report.
+#include "mmio.h"
+
+#include <chrono>
+#include <cstdio>
+#include <map>
+#include <mutex>
+
+namespace hw {
+namespace {
+
+std::map<uint32_t, uint32_t> g_regs;          // keyed by 4-byte-aligned physical address
+std::map<uint32_t, MmioStats> g_stats;        // keyed by exact physical address
+std::mutex g_mutex;
+const auto g_start = std::chrono::steady_clock::now();
+
+uint64_t micros() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_start).count());
+}
+
+// Physical address with the cached/uncached mirror folded (0xCDxxxxxx -> 0x0Dxxxxxx).
+uint32_t phys(uint32_t ea) { return ea & 0x0FFFFFFF; }
+
+constexpr uint32_t kDspCsr = 0x0C00500A;   // 16-bit
+constexpr uint16_t kCsrRes = 0x0001, kCsrHalt = 0x0004, kCsrAidInt = 0x0008, kCsrArInt = 0x0020,
+                   kCsrDspInt = 0x0080, kCsrDma = 0x0200, kCsrInit = 0x0800;
+
+uint32_t get_word(uint32_t a) {
+    auto it = g_regs.find(a & ~3u);
+    return it == g_regs.end() ? 0 : it->second;
+}
+void set_word(uint32_t a, uint32_t v) { g_regs[a & ~3u] = v; }
+
+uint32_t extract(uint32_t word, uint32_t a, int size) {
+    int shift = (4 - size - int(a & 3)) * 8;
+    uint32_t mask = size == 4 ? 0xFFFFFFFFu : ((1u << (size * 8)) - 1);
+    return (word >> shift) & mask;
+}
+uint32_t insert(uint32_t word, uint32_t a, int size, uint32_t v) {
+    int shift = (4 - size - int(a & 3)) * 8;
+    uint32_t mask = size == 4 ? 0xFFFFFFFFu : ((1u << (size * 8)) - 1);
+    return (word & ~(mask << shift)) | ((v & mask) << shift);
+}
+
+uint16_t read16_raw(uint32_t a) { return uint16_t(extract(get_word(a), a, 2)); }
+void write16_raw(uint32_t a, uint16_t v) { set_word(a, insert(get_word(a), a, 2, v)); }
+
+// Special read behaviour. Returns true if it produced the value.
+bool special_read(uint32_t a, int size, uint32_t& out) {
+    switch (a & ~1u) {
+    case 0x0C003024: out = 0x00000003; break;  // PI reset code: running
+    case 0x0C00302C: out = 0x246500B1; break;  // PI: Hollywood revision
+    case 0x0C005004: out = 0x8071; break;      // DSP->CPU mail high: mail present (init ack)
+    case 0x0C005006: out = 0xFEED; break;      // DSP->CPU mail low
+    case 0x0C005000: out = 0x0000; break;      // CPU->DSP mail high: DSP has read it
+    case 0x0C00502A: out = 0x0000; break;      // ARAM DMA count: done
+    case 0x0C00202C: case 0x0C00202E: {         // VI current position (line / pixel)
+        uint64_t line = (micros() * 15734 / 1000000) % 525 + 1;  // NTSC: ~15.7 kHz line rate
+        out = (a & ~1u) == 0x0C00202C ? uint32_t(line) : 1;
+        break;
+    }
+    case 0x0D006C08: case 0x0D006C0A: {         // AI sample counter (48 kHz)
+        uint32_t samples = uint32_t(micros() * 48 / 1000);
+        out = (a & ~1u) == 0x0D006C08 ? (samples >> 16) : (samples & 0xFFFF);
+        break;
+    }
+    default: return false;
+    }
+    if (size == 4) {
+        uint32_t lo;
+        if (!special_read(a + 2, 2, lo)) lo = read16_raw(a + 2);
+        out = (out << 16) | (lo & 0xFFFF);
+    } else if (size == 1) {
+        out = (a & 1) ? (out & 0xFF) : (out >> 8);
+    }
+    return true;
+}
+
+void special_write(uint32_t a, int size, uint32_t v) {
+    if (size == 4) {
+        special_write(a, 2, v >> 16);
+        special_write(a + 2, 2, v & 0xFFFF);
+        return;
+    }
+    if ((a & ~1u) == kDspCsr && size == 2) {
+        uint16_t old = read16_raw(kDspCsr), nv = uint16_t(v);
+        // Interrupt bits are write-1-to-clear; reset and busy bits finish instantly.
+        uint16_t irq = kCsrAidInt | kCsrArInt | kCsrDspInt;
+        uint16_t kept_irq = old & irq & ~(nv & irq);
+        nv = uint16_t((nv & ~irq) | kept_irq);
+        nv &= ~(kCsrRes | kCsrDma | kCsrInit);
+        write16_raw(kDspCsr, nv);
+        return;
+    }
+    if (size == 2) write16_raw(a, uint16_t(v));
+    else set_word(a, insert(get_word(a), a, 1, v));
+}
+
+}  // namespace
+
+uint32_t read(uint32_t ea, int size) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    uint32_t a = phys(ea);
+    auto& st = g_stats[a];
+    ++st.reads;
+    uint32_t v;
+    if (!special_read(a, size, v)) v = extract(get_word(a), a, size);
+    st.last_value = v;
+    return v;
+}
+
+void write(uint32_t ea, uint32_t value, int size) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    uint32_t a = phys(ea);
+    auto& st = g_stats[a];
+    ++st.writes;
+    st.last_value = value;
+    if (size == 4) set_word(a, value), special_write(a, 4, value);
+    else special_write(a, size, value);
+}
+
+std::vector<std::pair<uint32_t, MmioStats>> stats() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return {g_stats.begin(), g_stats.end()};
+}
+
+}  // namespace hw

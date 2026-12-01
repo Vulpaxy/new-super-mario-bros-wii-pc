@@ -167,6 +167,8 @@ uint8_t* translate_slow(Context&, uint32_t ea) {
 uint32_t read_spr(Context&, uint32_t) { return 0; }
 void write_spr(Context&, uint32_t, uint32_t) {}
 uint32_t read_timebase(Context&, int) { return 0; }
+uint32_t mmio_read(Context&, uint32_t ea, int) { std::printf("mmio read %08X\n", ea); std::exit(7); }
+void mmio_write(Context&, uint32_t ea, uint32_t, int) { std::printf("mmio write %08X\n", ea); std::exit(7); }
 }  // namespace ppc
 
 int main() {
