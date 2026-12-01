@@ -1,6 +1,7 @@
 // Draws the same random scenes with the CPU renderer and through OpenGL and
 // compares the pixels: colour combiner (TEV) settings, textures, indirect lookups,
 // alpha test, fog, depth and blending. Skipped where OpenGL isn't available.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
