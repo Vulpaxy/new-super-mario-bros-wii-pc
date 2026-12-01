@@ -1,10 +1,15 @@
 // nsmbw-extract: unpack the user's own NSMBW disc image into a local folder.
 //
-//   nsmbw-extract <disc image> <output dir> [--dolphin <folder>]... [--info]
+//   nsmbw-extract <disc image> <output dir> [--dolphin <folder>]... [--info] [--builtin]
+//
+// Decryption is done by the user's own Dolphin install (DolphinTool extract),
+// so this project never handles the disc key. If DolphinTool is missing, a
+// built-in ISO/WBFS reader is used with a keys.bin dump from the user's console.
 //
 // Output layout (all git-ignored, never redistributed):
 //   sys/boot.bin sys/bi2.bin sys/apploader.img sys/main.dol sys/fst.bin
 //   files/...           every file from the game's file system
+//   disc/               disc header (when extracted with DolphinTool)
 //   disc.txt            game ID, revision and container format
 #include <algorithm>
 #include <cstdio>
@@ -16,6 +21,7 @@
 #include <vector>
 
 #include "disc.h"
+#include "dolphintool.h"
 #include "keyfind.h"
 
 namespace fs = std::filesystem;
@@ -107,59 +113,38 @@ std::vector<std::string> default_dolphin_dirs() {
     return dirs;
 }
 
+void print_header(const uint8_t* header, const std::string& format) {
+    std::string game_id(reinterpret_cast<const char*>(header), 6);
+    std::string title(reinterpret_cast<const char*>(header + 0x20),
+                      strnlen(reinterpret_cast<const char*>(header + 0x20), 0x40));
+    std::printf("%s image: %s rev %d \"%s\"\n", format.c_str(), game_id.c_str(), int(header[7]), title.c_str());
+    if (game_id.compare(0, 3, "SMN") != 0)
+        std::fprintf(stderr, "warning: this does not look like New Super Mario Bros. Wii (SMNxxx)\n");
+}
+
 int usage() {
     std::fprintf(stderr,
-                 "usage: nsmbw-extract <disc image> <output dir> [--dolphin <folder>]... [--info]\n"
-                 "Reads your own NSMBW disc image (ISO or WBFS). The disc key is found in your\n"
-                 "Dolphin install; pass --dolphin if it is not in a standard location.\n");
+                 "usage: nsmbw-extract <disc image> <output dir> [--dolphin <folder>]... [--info] [--builtin]\n"
+                 "Unpacks your own NSMBW disc image (ISO, WBFS, RVZ...) using your Dolphin install's\n"
+                 "DolphinTool. Pass --dolphin if Dolphin is not in a standard location.\n");
     return 2;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    std::vector<std::string> positional, dolphin_dirs;
-    bool info_only = false;
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--dolphin" && i + 1 < argc) dolphin_dirs.push_back(argv[++i]);
-        else if (a == "--info") info_only = true;
-        else if (a.rfind("--", 0) == 0) return usage();
-        else positional.push_back(a);
-    }
-    if (positional.size() != (info_only ? 1u : 2u)) return usage();
-
+// Built-in reader: used only when DolphinTool is unavailable. Needs a keys.bin/otp.bin dump.
+int extract_builtin(DiscReader& disc_ref, const std::vector<std::string>& dolphin_dirs, const fs::path& out) {
+    auto* disc = &disc_ref;
     std::string err;
-    auto disc = open_disc(positional[0], err);
-    if (!disc) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-    uint8_t header[0x80];
-    if (!disc->read(0, header, sizeof header)) {
-        std::fprintf(stderr, "error: cannot read disc header\n");
-        return 1;
-    }
-    std::string game_id(reinterpret_cast<char*>(header), 6);
-    std::string title(reinterpret_cast<char*>(header + 0x20), strnlen(reinterpret_cast<char*>(header + 0x20), 0x40));
-    int revision = header[7];
-    std::printf("%s image: %s rev %d \"%s\"\n", disc->format_name().c_str(), game_id.c_str(), revision, title.c_str());
-    if (game_id.compare(0, 3, "SMN") != 0)
-        std::fprintf(stderr, "warning: this does not look like New Super Mario Bros. Wii (SMNxxx)\n");
-    if (info_only) return 0;
-
     PartitionInfo part;
     if (!find_game_partition(*disc, part, err)) {
         std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
+        return -1;
     }
     if (part.common_key_index != 0) {
         std::fprintf(stderr, "error: disc uses common key %d, only the standard key is supported\n",
                      part.common_key_index);
-        return 1;
+        return -1;
     }
 
-    if (dolphin_dirs.empty()) dolphin_dirs = default_dolphin_dirs();
     std::vector<std::string> files;
     for (auto& d : dolphin_dirs) {
         auto f = dolphin_candidate_files(d);
@@ -167,22 +152,21 @@ int main(int argc, char** argv) {
     }
     uint8_t key[16];
     std::string found_in;
-    std::printf("Looking for the disc key in %zu file(s)...\n", files.size());
+    std::printf("Looking for a keys.bin / otp.bin dump in %zu file(s)...\n", files.size());
     if (!find_common_key(*disc, part, files, key, found_in)) {
         std::fprintf(stderr,
-                     "error: could not find a key that decrypts this disc. Install Dolphin or pass\n"
-                     "       --dolphin <folder> pointing at your Dolphin install or a keys.bin dump.\n");
-        return 1;
+                     "error: no DolphinTool found and no key dump decrypts this disc. Install Dolphin\n"
+                     "       (or pass --dolphin <folder> pointing at it).\n");
+        return -1;
     }
     std::printf("Key found in %s\n", found_in.c_str());
 
     PartitionReader reader(*disc, part, key);
-    fs::path out = positional[1];
     std::vector<uint8_t> boot(0x440), bi2(0x2000), app_hdr(0x20);
     if (!reader.read(0, boot.data(), boot.size()) || !reader.read(0x440, bi2.data(), bi2.size()) ||
         !reader.read(0x2440, app_hdr.data(), app_hdr.size())) {
         std::fprintf(stderr, "error: cannot read partition system files\n");
-        return 1;
+        return -1;
     }
     write_file(out / "sys" / "boot.bin", boot);
     write_file(out / "sys" / "bi2.bin", bi2);
@@ -194,7 +178,7 @@ int main(int argc, char** argv) {
     if (!reader.read(dol_off, dol_hdr, sizeof dol_hdr) ||
         !copy_out(reader, dol_off, dol_size(dol_hdr), out / "sys" / "main.dol")) {
         std::fprintf(stderr, "error: cannot extract main.dol\n");
-        return 1;
+        return -1;
     }
 
     uint64_t fst_off = uint64_t(be32(boot.data() + 0x424)) << 2;
@@ -202,17 +186,86 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> fst(fst_size);
     if (!reader.read(fst_off, fst.data(), fst.size())) {
         std::fprintf(stderr, "error: cannot read file system table\n");
-        return 1;
+        return -1;
     }
     write_file(out / "sys" / "fst.bin", fst);
     int n = extract_fst(reader, fst, out / "files");
     if (n < 0) {
         std::fprintf(stderr, "error: file system table is damaged or a file could not be read\n");
+        return -1;
+    }
+    return n;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::vector<std::string> positional, dolphin_dirs;
+    bool info_only = false, builtin_only = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--dolphin" && i + 1 < argc) dolphin_dirs.push_back(argv[++i]);
+        else if (a == "--info") info_only = true;
+        else if (a == "--builtin") builtin_only = true;
+        else if (a.rfind("--", 0) == 0) return usage();
+        else positional.push_back(a);
+    }
+    if (positional.size() != (info_only ? 1u : 2u)) return usage();
+    if (dolphin_dirs.empty()) dolphin_dirs = default_dolphin_dirs();
+
+    std::string err;
+    auto disc = open_disc(positional[0], err);
+    if (disc) {
+        uint8_t header[0x80];
+        if (!disc->read(0, header, sizeof header)) {
+            std::fprintf(stderr, "error: cannot read disc header\n");
+            return 1;
+        }
+        print_header(header, disc->format_name());
+    } else if (info_only || builtin_only) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
         return 1;
     }
+    if (info_only) return 0;
 
+    fs::path out = positional[1];
+    std::error_code ec;
+    fs::create_directories(out, ec);
+    fs::path tool = builtin_only ? fs::path() : find_dolphin_tool(dolphin_dirs);
+    std::string format = disc ? disc->format_name() : "other";
+    if (!tool.empty()) {
+        std::printf("Extracting with %s...\n", tool.string().c_str());
+        if (!extract_with_dolphin_tool(tool, positional[0], out, err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+        if (!disc) {
+            std::ifstream hb(out / "disc" / "header.bin", std::ios::binary);
+            uint8_t header[0x80]{};
+            hb.read(reinterpret_cast<char*>(header), sizeof header);
+            print_header(header, "Disc");
+        }
+    } else {
+        if (!disc) {
+            std::fprintf(stderr, "error: %s, and no DolphinTool was found to read it\n", err.c_str());
+            return 1;
+        }
+        if (extract_builtin(*disc, dolphin_dirs, out) < 0) return 1;
+    }
+
+    // Record what was extracted, from the partition's own boot.bin.
+    uint8_t boot[8]{};
+    std::ifstream bf(out / "sys" / "boot.bin", std::ios::binary);
+    bf.read(reinterpret_cast<char*>(boot), sizeof boot);
+    size_t files = 0;
+    for (auto it = fs::recursive_directory_iterator(out / "files", ec); it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (ec) break;
+        if (it->is_regular_file(ec)) ++files;
+    }
     std::ofstream info(out / "disc.txt");
-    info << "game_id=" << game_id << "\nrevision=" << revision << "\nformat=" << disc->format_name() << "\n";
-    std::printf("Extracted main.dol and %d files to %s\n", n, out.string().c_str());
+    info << "game_id=" << std::string(reinterpret_cast<char*>(boot), 6) << "\nrevision=" << int(boot[7])
+         << "\nformat=" << format << "\nextracted_with=" << (tool.empty() ? "builtin" : "DolphinTool") << "\n";
+    std::printf("Extracted main.dol and %zu files to %s\n", files, out.string().c_str());
     return 0;
 }

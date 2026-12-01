@@ -1,4 +1,4 @@
-add_library(nsmbw_disc STATIC src/aes.cpp src/disc.cpp src/keyfind.cpp)
+add_library(nsmbw_disc STATIC src/aes.cpp src/disc.cpp src/keyfind.cpp src/dolphintool.cpp)
 target_include_directories(nsmbw_disc PUBLIC src)
 
 add_executable(nsmbw-extract src/main.cpp)

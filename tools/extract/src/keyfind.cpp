@@ -4,7 +4,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <cctype>
 
 namespace fs = std::filesystem;
 
@@ -17,7 +16,7 @@ std::vector<std::string> dolphin_candidate_files(const std::string& dolphin_dir)
         if (fs::is_regular_file(dolphin_dir, ec)) out.push_back(dolphin_dir);
         return out;
     }
-    // Dolphin executables, plus BootMii-style keys.bin / otp.bin dumps.
+    // BootMii-style keys.bin / otp.bin dumps from the user's own console.
     for (auto it = fs::recursive_directory_iterator(dolphin_dir, fs::directory_options::skip_permission_denied, ec);
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) break;
@@ -27,11 +26,7 @@ std::vector<std::string> dolphin_candidate_files(const std::string& dolphin_dir)
         }
         if (!it->is_regular_file(ec)) continue;
         auto name = it->path().filename().string();
-        auto ext = it->path().extension().string();
-        for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        bool is_exe = ext == ".exe" && (name.rfind("Dolphin", 0) == 0 || name.rfind("dolphin", 0) == 0);
-        bool is_keys = name == "keys.bin" || name == "otp.bin";
-        if (is_exe || is_keys) out.push_back(it->path().string());
+        if (name == "keys.bin" || name == "otp.bin") out.push_back(it->path().string());
     }
     return out;
 }

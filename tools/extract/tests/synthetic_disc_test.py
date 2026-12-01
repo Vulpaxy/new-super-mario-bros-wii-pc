@@ -1,7 +1,8 @@
 """End-to-end test for nsmbw-extract using a tiny synthetic Wii disc.
 
 The disc is generated here with a random, made-up "common key" hidden inside
-a fake Dolphin.exe, so the test needs no real game data or real keys.
+a fake keys.bin dump, and DolphinTool is
+faked by a small script, so the test needs no real game data or real keys.
 Usage: synthetic_disc_test.py <path to nsmbw-extract>
 """
 import os
@@ -110,7 +111,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         dolphin = os.path.join(tmp, "dolphin-test")
         os.makedirs(dolphin)
-        with open(os.path.join(dolphin, "Dolphin.exe"), "wb") as f:
+        with open(os.path.join(dolphin, "keys.bin"), "wb") as f:
             f.write(os.urandom(300_000) + common_key + os.urandom(1000))
         images = {"ISO": iso, "WBFS": build_wbfs(iso)}
         for fmt, data in images.items():
@@ -130,8 +131,47 @@ def main():
             empty = os.path.join(tmp, "no-dolphin")
             os.makedirs(empty, exist_ok=True)
             r = subprocess.run([exe, img, out + "-x", "--dolphin", empty], capture_output=True, text=True)
-            assert r.returncode == 1 and "could not find a key" in r.stderr, r.stderr
+            assert r.returncode == 1 and "no key dump decrypts this disc" in r.stderr, r.stderr
             print(f"ok {fmt}")
+        if os.name != "nt":  # the fake DolphinTool is a script, which Windows can't run as an .exe
+            check_dolphin_tool_path(exe, tmp, files)
+
+
+FAKE_TOOL = r"""#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+assert args[0] == "extract" and "-g" in args, args
+out = args[args.index("-o") + 1]
+data = os.path.join(out, "DATA")
+for d in ("sys", "files/Stage", "disc"):
+    os.makedirs(os.path.join(data, d), exist_ok=True)
+open(os.path.join(data, "sys", "main.dol"), "wb").write(b"DOL")
+open(os.path.join(data, "sys", "boot.bin"), "wb").write(b"SMNE01\0\2")
+open(os.path.join(data, "files", "Stage", "a.bin"), "wb").write(b"A")
+open(os.path.join(data, "disc", "header.bin"), "wb").write(b"SMNE01\0\2".ljust(0x80, b"\0"))
+"""
+
+
+def check_dolphin_tool_path(exe, tmp, files):
+    """When DolphinTool is present it must be used, even for formats we can't read (RVZ)."""
+    dolphin = os.path.join(tmp, "dolphin-with-tool", "Dolphin-x64")
+    os.makedirs(dolphin)
+    tool = os.path.join(dolphin, "dolphin-tool")
+    with open(tool, "w") as f:
+        f.write(FAKE_TOOL)
+    os.chmod(tool, 0o755)
+    img = os.path.join(tmp, "game.rvz")
+    with open(img, "wb") as f:
+        f.write(b"RVZ\x01" + b"\0" * 100)
+    out = os.path.join(tmp, "out-dolphintool")
+    stdout = run(exe, img, out, os.path.dirname(dolphin))
+    assert "Extracting with" in stdout and "1 files" in stdout, stdout
+    with open(os.path.join(out, "sys", "main.dol"), "rb") as f:
+        assert f.read() == b"DOL"
+    assert not os.path.exists(os.path.join(out, ".dolphintool-tmp"))
+    with open(os.path.join(out, "disc.txt")) as f:
+        assert "game_id=SMNE01" in f.read() and True
+    print("ok DolphinTool")
 
 
 if __name__ == "__main__":

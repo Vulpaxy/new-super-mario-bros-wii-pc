@@ -22,8 +22,8 @@ cmake -S . -B build && cmake --build build --config Release
 nsmbw-extract "path\to\your\game.wbfs" build\game
 ```
 
-Supports ISO and WBFS (RVZ is planned; for now convert with Dolphin's *Convert File*). Wii discs are encrypted, and this project does not ship the key: `nsmbw-extract` finds it in your Dolphin install (standard locations, or any `dolphin*` folder in Downloads; pass `--dolphin <folder>` otherwise) and only accepts a key that actually decrypts your disc.
+Your own Dolphin install does the decrypting (`DolphinTool extract`), so this project never handles the Wii disc key, and every format Dolphin reads works (ISO, WBFS, RVZ, ...). Dolphin is found in the standard locations or any `dolphin*` folder in Downloads; pass `--dolphin <folder>` otherwise. Without Dolphin, a built-in ISO/WBFS reader can use a `keys.bin` dumped from your own console.
 
 ## Status
 
-Disc extractor works on ISO/WBFS (tested with a synthetic disc). First milestone: boot to the title screen with keyboard input on Windows.
+Disc extractor works (verified on a real USA Rev 2 disc via DolphinTool). First milestone: boot to the title screen with keyboard input on Windows.
