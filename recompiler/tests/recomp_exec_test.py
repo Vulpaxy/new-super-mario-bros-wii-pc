@@ -69,6 +69,13 @@ class Asm:
     def finish(self):
         for i, kind, target, bo, bi, lk in self.fixups:
             off = self.labels[target] - (self.base + 4 * i)
+            if kind == "hi":
+                v = self.labels[target]
+                self.words[i] = lis(12, ((v + 0x8000) >> 16) & 0xFFFF)
+                continue
+            if kind == "lo":
+                self.words[i] = addi(12, 12, self.labels[target] & 0xFFFF)
+                continue
             if kind == "b":
                 self.words[i] = (18 << 26) | (off & 0x3FFFFFC) | lk
             else:
@@ -120,6 +127,15 @@ def build_program():
            ps_a(12, 5, 4, 0, 2),             # ps_muls0 f5 = f4 * f2.ps0 = (3, 6)
            psq_st(5, 24, 3, 0, 0),           # p[24] = 3, p[28] = 6
            0, 0, BLR)                        # padding words must be skipped
+    # cb_user(): passes "cb" as a callback built with lis/addi and calls it through ctr.
+    a.label("cb_user")
+    a.emit(MFLR_R0, stw(0, 4, 1), stwu(1, -16, 1))
+    a.fixups.append((len(a.words), "hi", "cb", 0, 0, 0)); a.words.append(0)
+    a.fixups.append((len(a.words), "lo", "cb", 0, 0, 0)); a.words.append(0)
+    a.emit(MTCTR_R0 & ~(31 << 21) | (12 << 21), 0x4E800421,  # mtctr r12 ; bctrl
+           addi(1, 1, 16), lwz(0, 4, 1), MTLR_R0, BLR)
+    a.label("cb")  # directly after a blr, reachable only through the lis/addi constant
+    a.emit(li(3, 77), BLR)
     text = a.finish()
     data = b"".join(struct.pack(">I", a.labels[f"case{n}"]) for n in range(3))
     return text, data, a.labels
@@ -187,6 +203,7 @@ int main() {
     for (uint32_t i = 0; i < 4; ++i) { ctx.gpr[3] = i; F_SW(ctx); std::printf("sw%u %d\n", i, int32_t(ctx.gpr[3])); }
     ppc::write_f32(ctx, 0x80150000, 1.5f); ctx.gpr[3] = 0x80150000; F_FLT(ctx);
     std::printf("flt %g\n", ppc::read_f32(ctx, 0x80150004));
+    F_CB_USER(ctx); std::printf("cb %u\n", ctx.gpr[3]);
     ppc::write_f32(ctx, 0x80160000, 1.5f); ppc::write_f32(ctx, 0x80160004, 2.5f);
     ppc::write8(ctx, 0x80160008, 4); ppc::write8(ctx, 0x80160009, 8);
     ctx.gpr[3] = 0x80160000; F_PS(ctx);
@@ -214,14 +231,14 @@ def main():
             f.write(build_dol(text, data))
         syms = os.path.join(tmp, "symbols.txt")
         with open(syms, "w") as f:
-            for name in ("caller", "bits", "sw", "flt", "ps"):
+            for name in ("caller", "bits", "sw", "flt", "ps", "cb_user"):
                 f.write(f"{labels[name]:08X} {name}\n")
         out = os.path.join(tmp, "out")
         r = subprocess.run([recomp, dol, out, "--symbols", syms], capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
-        assert "translated: 53 (100.00%)" in r.stdout, r.stdout
+        assert "translated: 66 (100.00%)" in r.stdout, r.stdout
         harness = os.path.join(out, "harness.cpp")
-        defs = {f"F_{n.upper()}": f"f_{labels[n]:08X}" for n in ("fact", "caller", "bits", "sw", "flt", "ps")}
+        defs = {f"F_{n.upper()}": f"f_{labels[n]:08X}" for n in ("fact", "caller", "bits", "sw", "flt", "ps", "cb_user")}
         src = HARNESS
         defs["DOL_PATH"] = '"' + dol.replace("\\", "/") + '"'
         for k, v in defs.items():
@@ -243,6 +260,7 @@ def main():
             f"bits2 {bits_ref(0xFFFFFFF1):08X}",
             "sw0 10", "sw1 20", "sw2 30", "sw3 -1",
             "flt 3",
+            "cb 77",
             "ps 5 1.5 3 6",
         ]
         got = r.stdout.strip().splitlines()

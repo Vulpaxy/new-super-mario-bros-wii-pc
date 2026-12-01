@@ -74,6 +74,32 @@ std::vector<Function> discover(const Dol& dol, const std::map<uint32_t, std::str
     // through bctr/bctrl, so each one starts a function. Splitting a function this way
     // is always safe: control that runs past a split continues with a tail call.
     for (uint32_t p : code_pointers_in_data(dol)) starts.insert(p);
+    // Code addresses built in registers (lis rX,hi ; addi/ori rY,rX,lo), e.g. callbacks
+    // passed to the printf core, also start functions.
+    for (const auto& s : dol.sections) {
+        if (!s.is_text) continue;
+        for (uint32_t off = 0; off + 4 <= s.data.size(); off += 4) {
+            uint32_t addr = s.address + off, raw;
+            dol.text_word(addr, raw);
+            if ((raw >> 26) != 15 || ((raw >> 16) & 31) != 0) continue;  // lis rX, hi
+            uint32_t rx = (raw >> 21) & 31, hi = raw << 16;
+            for (uint32_t k = 1; k <= 16; ++k) {
+                uint32_t nraw;
+                if (!dol.text_word(addr + 4 * k, nraw)) break;
+                uint32_t op = nraw >> 26, ra = (nraw >> 16) & 31, rt = (nraw >> 21) & 31;
+                uint32_t value = 0;
+                bool found = false;
+                if (op == 14 && ra == rx) value = hi + uint32_t(int32_t(int16_t(nraw & 0xFFFF))), found = true;  // addi
+                else if (op == 24 && rt == rx) value = hi | (nraw & 0xFFFF), found = true;                         // ori (rS=rX)
+                if (found) {
+                    if (!(value & 3) && dol.text_section_for(value)) starts.insert(value);
+                    break;
+                }
+                // Stop once rX is overwritten by something else.
+                if (((op >= 7 && op <= 15) || op == 32 || op == 34 || op == 40 || op == 42) && rt == rx) break;
+            }
+        }
+    }
     for (const auto& s : dol.sections) {
         if (!s.is_text) continue;
         starts.insert(s.address);
