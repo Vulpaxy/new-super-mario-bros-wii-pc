@@ -108,7 +108,7 @@ void setup_low_memory(ppc::Context& ctx, const fs::path& game) {
 
 namespace ppc {
 
-void call_indirect(Context& ctx, uint32_t target) {
+Function lookup_function(Context& ctx, uint32_t target) {
     ++g_indirect_calls;
     uint32_t lo = 0, hi = kFunctionCount;
     while (lo < hi) {
@@ -116,7 +116,7 @@ void call_indirect(Context& ctx, uint32_t target) {
         if (kFunctionTable[mid].address < target) lo = mid + 1;
         else hi = mid;
     }
-    if (lo < kFunctionCount && kFunctionTable[lo].address == target) return kFunctionTable[lo].fn(ctx);
+    if (lo < kFunctionCount && kFunctionTable[lo].address == target) return kFunctionTable[lo].fn;
     char why[96];
     std::snprintf(why, sizeof why, "indirect call to %08X, which is not the start of a known function", target);
     stop(ctx, why);

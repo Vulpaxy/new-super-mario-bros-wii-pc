@@ -43,8 +43,8 @@ std::string rec(const Fields& f, uint32_t reg) { return f.rc_bit() ? fmt(" ppc::
 
 // Code to transfer control to an address outside the current function and not return here.
 std::string tail_jump(uint32_t target, const EmitEnv& env) {
-    if (env.is_function && env.is_function(target)) return fmt("{ %s(ctx); return; }", fn_name(target).c_str());
-    return fmt("{ ppc::call_indirect(ctx, %s); return; }", hex(target).c_str());
+    if (env.is_function && env.is_function(target)) return fmt("{ PPC_TAILCALL(%s); }", fn_name(target).c_str());
+    return fmt("{ PPC_TAILCALL_INDIRECT(%s); }", hex(target).c_str());
 }
 
 std::string call(uint32_t target, uint32_t ret, const EmitEnv& env) {

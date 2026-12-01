@@ -146,13 +146,13 @@ HARNESS = r"""
 #include "dol_loader.h"
 
 namespace ppc {
-void call_indirect(Context& ctx, uint32_t target) {
+Function lookup_function(Context& ctx, uint32_t target) {
     uint32_t lo = 0, hi = kFunctionCount;
     while (lo < hi) {
         uint32_t mid = (lo + hi) / 2;
         if (kFunctionTable[mid].address < target) lo = mid + 1; else hi = mid;
     }
-    if (lo < kFunctionCount && kFunctionTable[lo].address == target) return kFunctionTable[lo].fn(ctx);
+    if (lo < kFunctionCount && kFunctionTable[lo].address == target) return kFunctionTable[lo].fn;
     std::printf("bad indirect call %08X\n", target);
     std::exit(3);
 }

@@ -25,7 +25,6 @@ constexpr uint32_t kMem1Size = 24u << 20;
 constexpr uint32_t kMem2Size = 64u << 20;
 
 // Hooks the runtime provides.
-void call_indirect(Context& ctx, uint32_t target);           // bctrl / blrl
 void unimplemented(Context& ctx, uint32_t addr, uint32_t raw);  // instruction the recompiler can't translate
 uint8_t* translate_slow(Context& ctx, uint32_t ea);          // MMIO and anything outside MEM1/MEM2
 uint32_t read_spr(Context& ctx, uint32_t spr);               // hardware SPRs (HID, WPAR, ...)
@@ -39,6 +38,15 @@ inline bool is_mmio(uint32_t ea) {
     uint32_t top = ea >> 24;
     return top == 0xCC || top == 0xCD || top == 0x0C || top == 0x0D;
 }
+
+// Tail calls: guaranteed with Clang so loops that cross function splits don't grow the stack.
+#if defined(__clang__)
+#define PPC_TAILCALL(fn) [[clang::musttail]] return fn(ctx)
+#define PPC_TAILCALL_INDIRECT(target) [[clang::musttail]] return ::ppc::lookup_function(ctx, target)(ctx)
+#else
+#define PPC_TAILCALL(fn) return fn(ctx)
+#define PPC_TAILCALL_INDIRECT(target) return ::ppc::call_indirect(ctx, target)
+#endif
 
 #ifdef PPC_ENABLE_TRACE
 void trace_enter(Context& ctx, uint32_t addr);
@@ -55,6 +63,9 @@ struct FunctionEntry {
 // Sorted table emitted by the recompiler, used by call_indirect.
 extern const FunctionEntry kFunctionTable[];
 extern const uint32_t kFunctionCount;
+// Runtime hook: the recompiled function at target (bctr/bctrl/blrl and unknown branches).
+Function lookup_function(Context& ctx, uint32_t target);
+inline void call_indirect(Context& ctx, uint32_t target) { lookup_function(ctx, target)(ctx); }
 
 inline uint8_t* host(Context& ctx, uint32_t ea) {
     uint32_t off = ea & 0x0FFFFFFF;

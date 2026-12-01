@@ -87,6 +87,13 @@ void special_write(uint32_t a, int size, uint32_t v) {
         special_write(a + 2, 2, v & 0xFFFF);
         return;
     }
+    // EXI channel control (0x0D00680C + 0x14 * ch): transfers finish instantly, so TSTART clears.
+    if (a >= 0x0D006800 && a < 0x0D006840 && ((a - 0x0D006800) % 0x14) / 4 == 3) {
+        uint32_t reg = a & ~3u;
+        uint32_t w = insert(get_word(reg), a, size, v) & ~1u;
+        set_word(reg, w);
+        return;
+    }
     if ((a & ~1u) == kDspCsr && size == 2) {
         uint16_t old = read16_raw(kDspCsr), nv = uint16_t(v);
         // Interrupt bits are write-1-to-clear; reset and busy bits finish instantly.

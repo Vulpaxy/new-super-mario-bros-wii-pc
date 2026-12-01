@@ -45,11 +45,35 @@ void load_symbols(const std::string& path, std::map<uint32_t, std::string>& out)
     }
 }
 
+// Words in data sections that point into code: candidate jump-table targets.
+std::set<uint32_t> code_pointers_in_data(const Dol& dol) {
+    std::set<uint32_t> out;
+    for (const auto& s : dol.sections) {
+        if (s.is_text) continue;
+        for (size_t off = 0; off + 4 <= s.data.size(); off += 4) {
+            uint32_t v = (uint32_t(s.data[off]) << 24) | (uint32_t(s.data[off + 1]) << 16) |
+                         (uint32_t(s.data[off + 2]) << 8) | s.data[off + 3];
+            if (!(v & 3) && dol.text_section_for(v)) out.insert(v);
+        }
+    }
+    return out;
+}
+
+std::string hexaddr(uint32_t a) {
+    char b[16];
+    std::snprintf(b, sizeof b, "0x%08Xu", a);
+    return b;
+}
+
 std::vector<Function> discover(const Dol& dol, const std::map<uint32_t, std::string>& symbols) {
     std::set<uint32_t> starts;
     starts.insert(dol.entry);
     for (auto& [a, n] : symbols)
         if (dol.text_section_for(a)) starts.insert(a);
+    // Code addresses stored in data (callbacks, vtables, jump tables) can be reached
+    // through bctr/bctrl, so each one starts a function. Splitting a function this way
+    // is always safe: control that runs past a split continues with a tail call.
+    for (uint32_t p : code_pointers_in_data(dol)) starts.insert(p);
     for (const auto& s : dol.sections) {
         if (!s.is_text) continue;
         starts.insert(s.address);
@@ -93,26 +117,6 @@ std::vector<Function> discover(const Dol& dol, const std::map<uint32_t, std::str
         out.push_back({*it, end, sym != symbols.end() ? sym->second : ""});
     }
     return out;
-}
-
-// Words in data sections that point into code: candidate jump-table targets.
-std::set<uint32_t> code_pointers_in_data(const Dol& dol) {
-    std::set<uint32_t> out;
-    for (const auto& s : dol.sections) {
-        if (s.is_text) continue;
-        for (size_t off = 0; off + 4 <= s.data.size(); off += 4) {
-            uint32_t v = (uint32_t(s.data[off]) << 24) | (uint32_t(s.data[off + 1]) << 16) |
-                         (uint32_t(s.data[off + 2]) << 8) | s.data[off + 3];
-            if (!(v & 3) && dol.text_section_for(v)) out.insert(v);
-        }
-    }
-    return out;
-}
-
-std::string hexaddr(uint32_t a) {
-    char b[16];
-    std::snprintf(b, sizeof b, "0x%08Xu", a);
-    return b;
 }
 
 std::string fn_name(uint32_t a) {
@@ -220,7 +224,7 @@ int main(int argc, char** argv) {
             bool ends_flow = last_raw == 0x4E800020 || last_raw == 0x4E800420 || (lop == 18 && !(last_raw & 1)) ||
                              (lop == 16 && ((last_raw >> 21) & 0x14) == 0x14 && !(last_raw & 1));
             if (!ends_flow) {
-                if (func_starts.count(fn.end)) body << "    " << fn_name(fn.end) << "(ctx); return;\n";
+                if (func_starts.count(fn.end)) body << "    PPC_TAILCALL(" << fn_name(fn.end) << ");\n";
                 else body << "    return;\n";
             }
             if (uses_dispatch) {
@@ -231,7 +235,7 @@ int main(int argc, char** argv) {
                     std::snprintf(cs, sizeof cs, "    case 0x%08Xu: goto L_%08X;\n", t, t);
                     body << cs;
                 }
-                body << "    default: ppc::call_indirect(ctx, ctx.ctr); return;\n    }\n";
+                body << "    default: PPC_TAILCALL_INDIRECT(ctx.ctr);\n    }\n";
             }
 
             if (!fn.name.empty()) o << "// " << fn.name << "\n";
