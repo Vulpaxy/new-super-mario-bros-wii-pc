@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <mutex>
@@ -244,12 +245,15 @@ private:
     const std::function<void(int)>* job_ = nullptr;
 };
 
-// NSMBW_QUALITY=low: only every other pixel in each direction is drawn, and copies
-// out of the EFB fill in the rest (a quarter of the work, blockier picture).
-bool low_quality() {
-    static const bool v = [] {
+// Picture quality. In low quality only every other pixel in each direction is
+// drawn, and copies out of the EFB fill in the rest (a quarter of the work, a
+// blockier picture). NSMBW_QUALITY=high|low fixes it; by default (auto) it drops
+// to low while drawing can't keep up with 60 frames a second.
+int quality_setting() {  // 0 auto, 1 high, 2 low
+    static const int v = [] {
         const char* e = std::getenv("NSMBW_QUALITY");
-        return e && std::strcmp(e, "low") == 0;
+        if (!e) return 0;
+        return std::strcmp(e, "high") == 0 ? 1 : std::strcmp(e, "low") == 0 ? 2 : 0;
     }();
     return v;
 }
@@ -718,6 +722,7 @@ void Gpu::flush() {
         s.batch.clear(), s.cur = nullptr;
         return;
     }
+    const auto started = std::chrono::steady_clock::now();
     uint64_t area = 0;
     for (const Tri& t : s.tris) area += uint64_t(t.x1 - t.x0 + 1) * uint64_t(t.y1 - t.y0 + 1);
     if (!s.pool) s.pool.reset(new Pool(render_threads()));
@@ -746,6 +751,7 @@ void Gpu::flush() {
         for (int i = 0; i < 3; ++i) counts[i] = total[i].load();
     }
     stats_.pixels += counts[0], stats_.z_rejected += counts[1], stats_.alpha_rejected += counts[2];
+    fill_us_ += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
     s.tris.clear();
     s.batch.clear(), s.cur = nullptr;
 }
@@ -762,7 +768,7 @@ void Gpu::fill(const void* tri, int row0, int row1, uint64_t* counts) {
     };
     const int64_t step[3] = {-(p2.y - p1.y) * 16, -(p0.y - p2.y) * 16, -(p1.y - p0.y) * 16};
     float val[kAttrs + 2], attr[kAttrs];
-    const bool half = low_quality();
+    const bool half = half_;
     for (int y = std::max(t.y0, row0); y <= std::min(t.y1, row1); ++y) {
         if (half && (y & 1)) continue;
         const int64_t py = int64_t(y) * 16 + 8, px = int64_t(t.x0) * 16 + 8;
@@ -1326,7 +1332,7 @@ void Gpu::clear_efb(int x0, int y0, int w, int h) {
 void Gpu::efb_copy(uint32_t trigger) {
     const int x0 = int(bits(bp_[0x49], 0, 10)), y0 = int(bits(bp_[0x49], 10, 10));
     const int w = int(bits(bp_[0x4A], 0, 10)) + 1, h = int(bits(bp_[0x4A], 10, 10)) + 1;
-    if (low_quality()) {  // spread each drawn pixel over its 2x2 block
+    if (half_) {  // spread each drawn pixel over its 2x2 block
         for (int y = y0 & ~1; y < std::min(kEfbHeight, y0 + h); y += 2)
             for (int x = x0 & ~1; x < std::min(kEfbWidth, x0 + w); x += 2) {
                 const size_t at = size_t(y) * kEfbWidth + size_t(x);
@@ -1363,6 +1369,7 @@ void Gpu::efb_copy(uint32_t trigger) {
             }
         }
         ++stats_.xfb_copies;
+        choose_quality();
         if (on_xfb_copy) on_xfb_copy(dest, stride, uint32_t(w), uint32_t(out_h));
     } else {
         copy_to_texture(trigger, x0, y0, w, h);
@@ -1457,6 +1464,28 @@ void Gpu::copy_to_texture(uint32_t trigger, int x0, int y0, int w, int h) {
             }
         }
     ++tex_gen_;  // a texture may have been drawn into
+}
+
+// After each frame: with automatic quality, go to low quality when filling pixels
+// took more than ~12 ms per frame for a while, and back when high quality would
+// fit again (low quality does about a quarter of the work).
+void Gpu::choose_quality() {
+    const int setting = quality_setting();
+    const double ms = double(fill_us_) / 1000.0;
+    fill_us_ = 0;
+    if (setting) {
+        half_ = setting == 2;
+        return;
+    }
+    fill_avg_ms_ = fill_avg_ms_ * 0.9 + ms * 0.1;
+    if (++frames_since_switch_ < 60) return;
+    const bool want_low = half_ ? fill_avg_ms_ * 4 > 9.0 : fill_avg_ms_ > 12.0;
+    if (want_low != half_) {
+        half_ = want_low;
+        frames_since_switch_ = 0;
+        fill_avg_ms_ = half_ ? fill_avg_ms_ / 4 : fill_avg_ms_ * 4;  // expected cost in the new quality
+        std::fprintf(stderr, "[gx] quality: %s\n", half_ ? "low (drawing can't keep up)" : "high");
+    }
 }
 
 std::string Gpu::summary() const {

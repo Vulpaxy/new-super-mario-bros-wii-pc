@@ -77,6 +77,7 @@ private:
     void efb_copy(uint32_t trigger);
     void copy_to_texture(uint32_t trigger, int x0, int y0, int w, int h);
     void clear_efb(int x0, int y0, int w, int h);
+    void choose_quality();
 
     uint32_t bp_[256]{};
     uint32_t bp_mask_ = 0xFFFFFF;
@@ -94,6 +95,10 @@ private:
     std::unordered_map<uint64_t, TexEntry> textures_;
     uint64_t tex_gen_ = 1;  // bumped when texture memory may have changed
     GpuStats stats_;
+    bool half_ = false;  // low quality: every other pixel each way
+    uint64_t fill_us_ = 0;
+    double fill_avg_ms_ = 0;
+    int frames_since_switch_ = 0;
     struct State;
     std::unique_ptr<State> st_;
 };
