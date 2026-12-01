@@ -12,3 +12,4 @@ game/
 *.arc
 *.szs
 generated/
+__pycache__/
