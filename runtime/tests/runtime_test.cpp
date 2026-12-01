@@ -259,6 +259,27 @@ int main(int argc, char** argv) {
     CHECK((left & 0xFF) > 0xD0 && (left >> 16) < 0x30);   // blue
     CHECK((right & 0xFF) > 0xD0 && (right >> 16) > 0xD0);  // white
     CHECK(hw::summary().find("textures decoded") != std::string::npos);
+    // The same quad through an indirect lookup that moves the texture two texels
+    // to the left: an RGBA8 map whose alpha (130) is biased to +2, times a 0.5
+    // matrix scaled by 2. The left half now shows the white texels too.
+    for (int i = 0; i < 16; ++i) ppc::write16(ctx, 0x90310000 + 2 * i, 130 << 8), ppc::write16(ctx, 0x90310020 + 2 * i, 0);
+    bp(0x00010011);                      // ... and one indirect lookup
+    bp(0x27000001);                      // indirect lookup 0: texture 1, coordinate 0
+    bp(0x25000000);                      // no coordinate scaling
+    bp(0x10000210);                      // stage 0: lookup 0, 8 bits, bias s, matrix 0
+    bp(0x06000000 | (2 << 22) | 512), bp(0x07000000 | (512 << 11)), bp(0x08000000 | (1 << 22));
+    bp(0x81000000);
+    bp(0x89000000 | (6 << 20) | (3 << 10) | 3);  // 4x4 RGBA8
+    bp(0x95000000 | (0x10310000 >> 5));
+    gp8(0x80), ppc::write16(ctx, 0xCC008000, 4);
+    for (const auto& q : quad) gp32(f(q[0])), gp32(f(q[1])), gp32(f(-0.5f)), gp32(f(q[2])), gp32(f(q[3]));
+    bp(0x52004000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    hw::tick();
+    frame = video::last_frame(fw, fh);
+    const uint32_t moved = frame[15 * 40 + 5];
+    CHECK((moved & 0xFF) > 0xD0 && (moved >> 16) > 0xD0);  // white
+    bp(0x10000000), bp(0x00000011);
     {
         const std::string bmp = (fs::path(argc > 1 ? argv[1] : ".") / "runtime_test_frame.bmp").string();
         CHECK(video::save_bmp(bmp.c_str()) && fs::file_size(bmp) == 54 + 120 * 30);
@@ -279,7 +300,7 @@ int main(int argc, char** argv) {
     hw::gpu_sync();
     CHECK(hw::pending_interrupts() == 0x400);
     ppc::write16(ctx, 0xCC00100A, 0x000A);
-    CHECK(hw::summary().find("4 frame copies") != std::string::npos);
+    CHECK(hw::summary().find("5 frame copies") != std::string::npos);
     ppc::write32(ctx, 0xCC003004, 0);
     std::printf("interrupts ok\n");
 
