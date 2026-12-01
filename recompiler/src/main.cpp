@@ -153,6 +153,40 @@ std::string fn_name(uint32_t a) {
 
 }  // namespace
 
+// The runtime replaces the SDK's thread context switch. Its two functions are found by
+// what they do with an OSContext (pointer in r3), so no per-game addresses are needed:
+//   OSSaveContext: stmw r13,0x34(r3) and no rfi.
+//   OSLoadContext: lhz rX,0x1A2(r3) (context state) and rfi.
+template <typename Funcs>
+void find_sdk_functions(const Dol& dol, const Funcs& funcs, std::map<uint32_t, std::string>& hle) {
+    std::map<std::string, std::vector<uint32_t>> found;
+    for (const auto& fn : funcs) {
+        bool stmw13 = false, state_load = false, rfi = false;
+        for (uint32_t a = fn.start; a < fn.end; a += 4) {
+            uint32_t raw = 0;
+            dol.text_word(a, raw);
+            uint32_t op = raw >> 26, rs = (raw >> 21) & 31, ra = (raw >> 16) & 31, d = raw & 0xFFFF;
+            if (op == 47 && rs == 13 && ra == 3 && d == 0x34) stmw13 = true;
+            if (op == 40 && ra == 3 && d == 0x1A2) state_load = true;
+            if (raw == 0x4C000064) rfi = true;
+        }
+        if (stmw13 && !rfi) found["OSSaveContext"].push_back(fn.start);
+        if (state_load && rfi) found["OSLoadContext"].push_back(fn.start);
+    }
+    for (const char* name : {"OSSaveContext", "OSLoadContext"}) {
+        bool listed = false;
+        for (auto& [a, n] : hle) listed |= n == name;
+        auto& at = found[name];
+        if (listed) continue;
+        if (at.size() == 1) {
+            hle[at[0]] = name;
+            std::printf("found %s at %08X\n", name, at[0]);
+        } else {
+            std::printf("could not pin down %s (%zu candidates); list it in the --hle file\n", name, at.size());
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> pos;
     std::string symbols_path, hle_path;
@@ -185,6 +219,7 @@ int main(int argc, char** argv) {
     std::set<uint32_t> func_starts;
     for (auto& f : funcs) func_starts.insert(f.start);
     auto data_ptrs = code_pointers_in_data(dol);
+    find_sdk_functions(dol, funcs, hle);
 
     fs::path out = pos[1];
     std::error_code ec;

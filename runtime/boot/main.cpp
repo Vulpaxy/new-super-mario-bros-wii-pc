@@ -1,6 +1,8 @@
 // nsmbw: boots the recompiled game.
 //
-//   nsmbw <extracted game folder> [--watchdog <seconds>]
+//   nsmbw <extracted game folder> [--nand <folder>] [--watchdog <seconds>]
+//
+// --nand: folder standing in for the console's internal storage (saves, settings).
 //
 // --watchdog N: after N seconds, print the most recently entered functions, the
 // most-called functions and the most-polled hardware registers, then exit.
@@ -30,7 +32,9 @@
 #include <windows.h>
 #endif
 
+#include "disc_files.h"
 #include "dol_loader.h"
+#include "ios.h"
 #include "mmio.h"
 #include "ppc_context.h"
 
@@ -42,7 +46,6 @@ std::map<uint32_t, uint32_t> g_sprs;
 std::set<uint32_t> g_logged_pages;
 std::vector<uint8_t> g_scratch(0x10000);  // backing for unknown/MMIO addresses
 uint64_t g_indirect_calls = 0;
-const auto g_start = std::chrono::steady_clock::now();
 
 // --- Tracing (only fed when built with PPC_ENABLE_TRACE) ---------------------
 std::array<std::atomic<uint32_t>, 256> g_recent{};
@@ -114,6 +117,19 @@ void setup_low_memory(ppc::Context& ctx, const fs::path& game) {
     put32(ctx, 0x80003138, 0x00000011);  // Hollywood version
     put32(ctx, 0x80003140, 0x00380000);  // IOS version (IOS56)
     put32(ctx, 0x80003188, 0x00380000);  // IOS version the game asked for
+
+    // The disc's file system table, which the apploader would have loaded: top of MEM1.
+    fsys::DiscFiles disc;
+    std::string err;
+    if (disc.open(game, err)) {
+        const auto& fst = disc.fst();
+        uint32_t at = (0x81800000u - uint32_t(fst.size())) & ~0x1Fu;
+        for (size_t i = 0; i < fst.size(); ++i) ppc::write8(ctx, at + uint32_t(i), fst[i]);
+        put32(ctx, 0x80000038, at);                       // FST location
+        put32(ctx, 0x8000003C, uint32_t(fst.size()));     // FST max size
+    } else {
+        std::fprintf(stderr, "warning: %s; the game will not find its files\n", err.c_str());
+    }
 }
 
 }  // namespace
@@ -164,14 +180,11 @@ void trace_enter(Context&, uint32_t addr) {
     g_total_calls.fetch_add(1, std::memory_order_relaxed);
 }
 
-uint32_t read_spr(Context&, uint32_t spr) { return g_sprs[spr]; }
-void write_spr(Context&, uint32_t spr, uint32_t value) { g_sprs[spr] = value; }
-
-uint32_t read_timebase(Context&, int upper) {
-    // Broadway's timebase runs at 60.75 MHz.
-    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_start).count();
-    uint64_t tb = uint64_t(ns) * 6075 / 100000;
-    return upper ? uint32_t(tb >> 32) : uint32_t(tb);
+constexpr uint32_t kSprDec = 22;
+uint32_t read_spr(Context&, uint32_t spr) { return spr == kSprDec ? read_decrementer() : g_sprs[spr]; }
+void write_spr(Context&, uint32_t spr, uint32_t value) {
+    if (spr == kSprDec) write_decrementer(value);
+    else g_sprs[spr] = value;
 }
 
 }  // namespace ppc
@@ -179,17 +192,21 @@ uint32_t read_timebase(Context&, int upper) {
 int main(int argc, char** argv) {
     std::vector<std::string> pos;
     int watchdog = 0;
+    std::string nand_arg;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--watchdog" && i + 1 < argc) watchdog = std::atoi(argv[++i]);
+        else if (a == "--nand" && i + 1 < argc) nand_arg = argv[++i];
         else pos.push_back(a);
     }
     if (pos.size() != 1) {
-        std::fprintf(stderr, "usage: nsmbw <extracted game folder> [--watchdog <seconds>]\n");
+        std::fprintf(stderr, "usage: nsmbw <extracted game folder> [--nand <folder>] [--watchdog <seconds>]\n");
         return 2;
     }
     fs::path game = pos[0];
     if (!fs::exists(game / "sys" / "main.dol") && fs::exists(game / "DATA" / "sys" / "main.dol")) game /= "DATA";
+    // Save data and system settings: a "nand" folder next to the extracted game by default.
+    fs::path nand = nand_arg.empty() ? fs::absolute(game).parent_path() / "nand" : fs::path(nand_arg);
 
     std::vector<uint8_t> mem1(ppc::kMem1Size), mem2(ppc::kMem2Size);
     ppc::Context ctx;
@@ -204,6 +221,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     setup_low_memory(ctx, game);
+    ios::init(ctx.mem1, ctx.mem2, game, nand);
+    ppc::runtime_init(ctx);
     ctx.gpr[1] = 0x816FFFF0;  // provisional stack until the game sets its own
     std::fprintf(stderr, "booting %s at %08X (%u recompiled functions)\n", game.string().c_str(), entry,
                  ppc::kFunctionCount);

@@ -14,4 +14,9 @@ uint32_t read(uint32_t ea, int size);
 void write(uint32_t ea, uint32_t value, int size);
 std::vector<std::pair<uint32_t, MmioStats>> stats();
 
+// Interrupt causes (PI INTSR bits) that are raised and not masked by INTMR.
+uint32_t pending_interrupts();
+// Advance timed hardware events (the 60 Hz video interrupt). Called often.
+void tick();
+
 }  // namespace hw

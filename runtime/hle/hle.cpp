@@ -93,6 +93,8 @@ const std::unordered_map<std::string, Handler>& handlers_by_name() {
         {"DCFlushRange", no_op},
         {"DCStoreRange", no_op},
         {"DCInvalidateRange", no_op},
+        {"OSSaveContext", hle_os_save_context},
+        {"OSLoadContext", hle_os_load_context},
     };
     return m;
 }
@@ -103,6 +105,12 @@ const std::unordered_map<uint32_t, Handler>& handlers_by_address() {
         for (const HleEntry* e = kHleTable; e->name; ++e) {
             auto it = handlers_by_name().find(e->name);
             if (it != handlers_by_name().end()) r[e->address] = it->second;
+            else std::fprintf(stderr, "[hle] no handler for %s (%08X)\n", e->name, e->address);
+        }
+        for (const char* needed : {"OSSaveContext", "OSLoadContext"}) {
+            bool found = false;
+            for (const HleEntry* e = kHleTable; e->name; ++e) found |= std::strcmp(e->name, needed) == 0;
+            if (!found) std::fprintf(stderr, "[hle] %s not found in this game: threads will not switch\n", needed);
         }
         return r;
     }();

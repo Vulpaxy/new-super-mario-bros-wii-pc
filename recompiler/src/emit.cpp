@@ -199,7 +199,8 @@ EmitResult emit_op31(uint32_t addr, const Fields& f) {
     case 83: return ok("mfmsr", fmt("r[%u] = ctx.msr;", d));
     case 595: case 659: return ok("mfsr", fmt("r[%u] = 0u; /* segment registers unused */", d));
     case 210: case 242: return ok("mtsr", "/* segment registers unused */");
-    case 146: return ok("mtmsr", fmt("ctx.msr = r[%u];", d));
+    case 146:  // interrupts may have just been turned on
+        return ok("mtmsr", fmt("{ uint32_t old_msr = ctx.msr; ctx.msr = r[%u]; if (ctx.msr & ~old_msr & 0x8000u) ppc::poll(ctx); }", d));
     case 86: case 54: case 470: case 982: case 598: case 854: case 278: case 246:
         return ok("cache/sync", "/* cache or sync: no-op */");
     case 1014: return ok("dcbz", fmt("{ uint32_t ea = (%s + r[%u]) & ~31u; for (uint32_t i = 0; i < 32; i += 4) ppc::write32(ctx, ea + i, 0); }", base(a).c_str(), b));
@@ -419,7 +420,7 @@ EmitResult emit_instruction(uint32_t addr, uint32_t raw, const EmitEnv& env) {
         if (raw & 1) return ok("bl", call(t, addr + 4, env));
         // "b ." is how the game halts itself on a fatal error; an empty C++ loop would be UB.
         if (t == addr) return ok("b.", fmt("ppc::halt_forever(ctx, %s);", hex(addr).c_str()));
-        if (inside(t, env)) return ok("b", "goto " + label(t) + ";");
+        if (inside(t, env)) return ok("b", std::string(t <= addr ? "PPC_POLL(); " : "") + "goto " + label(t) + ";");
         return ok("b", tail_jump(t, env));
     }
     case 16: {  // bc
@@ -428,7 +429,7 @@ EmitResult emit_instruction(uint32_t addr, uint32_t raw, const EmitEnv& env) {
         std::string pre, cond = branch_condition(d, a, pre);
         std::string body;
         if (raw & 1) body = "{ " + call(t, addr + 4, env) + " }";
-        else if (inside(t, env)) body = "goto " + label(t) + ";";
+        else if (inside(t, env)) body = t <= addr ? "{ PPC_POLL(); goto " + label(t) + "; }" : "goto " + label(t) + ";";
         else body = tail_jump(t, env);
         return ok("bc", guarded(pre, cond, body));
     }

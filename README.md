@@ -42,6 +42,12 @@ build\runtime\nsmbw.exe <extracted game folder>
 
 `nsmbw` loads `main.dol` into emulated memory, sets up the values the Wii's boot code leaves in low memory, and runs the recompiled entry point. For now it logs where execution stops (an unknown indirect call, an untranslated instruction, or hardware it doesn't emulate yet) so the runtime can be filled in piece by piece.
 
+What the runtime provides so far:
+
+- **IOS stand-in.** The game's requests to the Wii's I/O processor are answered on the PC. Disc reads (`/dev/di`) are served from the extracted files, using the disc's own file table to find which file each offset came from. The console's internal storage is a `nand` folder next to the extracted game (or `--nand <folder>`); default system settings (`SYSCONF`, `setting.txt`) are created there on first run, and save data will go there too.
+- **Interrupts.** Recompiled code checks for pending interrupts at loop back-edges and when it re-enables interrupts, then runs the game's own handler. IPC replies, the 60 Hz video interrupt, DSP/ARAM interrupts and the decrementer are delivered.
+- **Threads.** Each game thread runs on its own host fiber. The SDK's `OSSaveContext`/`OSLoadContext` are found automatically by the recompiler and replaced.
+
 ## Status
 
 Disc extractor works (verified on a real USA Rev 2 disc via DolphinTool). First milestone: boot to the title screen with keyboard input on Windows.

@@ -19,6 +19,7 @@ struct Context {
     uint32_t gqr[8]{};
     uint8_t* mem1 = nullptr;  // 24 MB at 0x80000000 (cached) / 0xC0000000 (uncached)
     uint8_t* mem2 = nullptr;  // 64 MB at 0x90000000 / 0xD0000000
+    int32_t poll_budget = 0;  // loop back-edges left before the next interrupt check
 };
 
 constexpr uint32_t kMem1Size = 24u << 20;
@@ -35,6 +36,18 @@ uint32_t read_timebase(Context& ctx, int upper);
 [[noreturn]] void halt_forever(Context& ctx, uint32_t addr);
 // High-level replacement for a game function listed in the HLE table. Returns true if handled.
 bool hle_dispatch(Context& ctx, uint32_t addr);
+
+// Interrupt check: generated code runs PPC_POLL() at loop back-edges and calls poll()
+// directly when mtmsr turns interrupts on.
+void poll(Context& ctx);
+#define PPC_POLL() do { if (--ctx.poll_budget < 0) ::ppc::poll(ctx); } while (0)
+// Runtime start-up (fibers, interrupt state). Call once before running guest code.
+void runtime_init(Context& ctx);
+uint32_t read_decrementer();
+void write_decrementer(uint32_t value);
+// Replacements for the SDK's context switch (see exceptions.cpp).
+bool hle_os_save_context(Context& ctx);
+bool hle_os_load_context(Context& ctx);
 
 // Hardware registers (0xCC000000 / 0xCD000000 and their cached mirrors).
 uint32_t mmio_read(Context& ctx, uint32_t ea, int size);

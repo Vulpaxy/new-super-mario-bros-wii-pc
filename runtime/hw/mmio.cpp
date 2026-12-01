@@ -8,8 +8,11 @@
 
 #include <chrono>
 #include <cstdio>
+#include <deque>
 #include <map>
 #include <mutex>
+
+#include "ios.h"
 
 namespace hw {
 namespace {
@@ -21,12 +24,26 @@ bool g_dsp_mail_valid = false;               // DSP->CPU mailbox has unread mail
 uint32_t g_dsp_mail = 0x8071FEED;            // what the DSP's boot code sends
 const auto g_start = std::chrono::steady_clock::now();
 
+// IPC with IOS (Hollywood registers 0x0D000000..0x0D00000B, PPC side).
+struct Ipc {
+    uint32_t ppcmsg = 0, armmsg = 0;
+    bool y1 = false, y2 = false, iy1 = false, iy2 = false;
+    std::deque<uint32_t> replies;  // requests answered but not yet handed back
+} g_ipc;
+uint32_t g_hollywood_irq = 0;  // latched Hollywood interrupt flags other than IPC
+uint64_t g_next_vi_us = 0;
+constexpr uint64_t kFrameUs = 16683;  // NTSC 59.94 Hz
+
 uint64_t micros() {
     return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_start).count());
 }
 
 // Physical address with the cached/uncached mirror folded (0xCDxxxxxx -> 0x0Dxxxxxx).
-uint32_t phys(uint32_t ea) { return ea & 0x0FFFFFFF; }
+uint32_t phys(uint32_t ea) {
+    uint32_t a = ea & 0x0FFFFFFF;
+    if ((a & 0xFFFF0000) == 0x0D800000) a &= ~0x00800000u;  // full Hollywood view of the PPC registers
+    return a;
+}
 
 constexpr uint32_t kDspCsr = 0x0C00500A;   // 16-bit
 constexpr uint16_t kCsrRes = 0x0001, kCsrHalt = 0x0004, kCsrAidInt = 0x0008, kCsrArInt = 0x0020,
@@ -52,8 +69,64 @@ uint32_t insert(uint32_t word, uint32_t a, int size, uint32_t v) {
 uint16_t read16_raw(uint32_t a) { return uint16_t(extract(get_word(a), a, 2)); }
 void write16_raw(uint32_t a, uint16_t v) { set_word(a, insert(get_word(a), a, 2, v)); }
 
+uint32_t ipc_ctrl() {
+    return (g_ipc.y2 ? 0x02 : 0) | (g_ipc.y1 ? 0x04 : 0) | (g_ipc.iy1 ? 0x10 : 0) | (g_ipc.iy2 ? 0x20 : 0);
+}
+// Hollywood interrupt flags seen by the PPC. The IPC bit is level-triggered: it stays
+// set while a reply or acknowledgement is waiting and its interrupt is enabled.
+uint32_t hollywood_flags() {
+    bool ipc = (g_ipc.y1 && g_ipc.iy1) || (g_ipc.y2 && g_ipc.iy2);
+    return g_hollywood_irq | (ipc ? 0x40000000u : 0);
+}
+// Hand the next finished request back once the PPC has cleared the previous one.
+void ipc_update() {
+    if (!g_ipc.y1 && !g_ipc.y2 && !g_ipc.replies.empty()) {
+        g_ipc.armmsg = g_ipc.replies.front();
+        g_ipc.replies.pop_front();
+        g_ipc.y1 = true;
+    }
+}
+void ipc_ctrl_write(uint32_t v) {
+    g_ipc.iy1 = v & 0x10;
+    g_ipc.iy2 = v & 0x20;
+    if (v & 0x02) g_ipc.y2 = false;  // acknowledgement taken
+    if (v & 0x04) g_ipc.y1 = false;  // reply taken
+    if (v & 0x01) {                  // execute the request at PPCMSG
+        if (ios::execute(g_ipc.ppcmsg)) g_ipc.replies.push_back(g_ipc.ppcmsg);
+        g_ipc.y2 = true;
+        return;  // the reply follows once the acknowledgement is cleared
+    }
+    ipc_update();
+}
+
+// PI interrupt cause register, computed from the devices.
+uint32_t pi_cause() {
+    uint32_t c = 0x10000;  // reset button not pressed
+    uint32_t mask = get_word(0x0D000034);
+    if (hollywood_flags() & mask) c |= 0x4000;
+    for (uint32_t r = 0x0C002030; r <= 0x0C00203C; r += 4) {  // VI display interrupts 0-3
+        uint32_t w = get_word(r);
+        if ((w & 0x80000000u) && (w & 0x10000000u)) c |= 0x100;
+    }
+    uint16_t csr = read16_raw(kDspCsr);  // DSP, ARAM and AI DMA interrupts with their masks
+    if (csr & (csr << 1) & (kCsrAidInt | kCsrArInt | kCsrDspInt)) c |= 0x40;
+    return c;
+}
+
 // Special read behaviour. Returns true if it produced the value.
 bool special_read(uint32_t a, int size, uint32_t& out) {
+    uint32_t word;
+    switch (a & ~3u) {
+    case 0x0C003000: word = pi_cause(); break;
+    case 0x0D000000: word = g_ipc.ppcmsg; break;
+    case 0x0D000004: word = ipc_ctrl(); break;
+    case 0x0D000008: word = g_ipc.armmsg; break;
+    case 0x0D000030: word = hollywood_flags(); break;
+    default: goto halves;
+    }
+    out = extract(word, a, size);
+    return true;
+halves:
     switch (a & ~1u) {
     case 0x0C003024: out = 0x00000003; break;  // PI reset code: running
     case 0x0C00302C: out = 0x246500B1; break;  // PI: Hollywood revision
@@ -84,6 +157,14 @@ bool special_read(uint32_t a, int size, uint32_t& out) {
 }
 
 void special_write(uint32_t a, int size, uint32_t v) {
+    switch (a) {  // Hollywood registers the SDK only writes as whole words
+    case 0x0D000000: if (size == 4) { g_ipc.ppcmsg = v; return; } break;
+    case 0x0D000004: if (size == 4) { ipc_ctrl_write(v); return; } break;
+    case 0x0D000030: if (size == 4) { g_hollywood_irq &= ~v; return; } break;  // write 1 to clear
+    case 0x0C003000: if (size == 4) return; break;  // causes clear at their source
+    default: break;
+    }
+    // VI display interrupt status (bit 31 of 0x0C002030..3C) is cleared by writing 0.
     if (size == 4) {
         special_write(a, 2, v >> 16);
         special_write(a + 2, 2, v & 0xFFFF);
@@ -137,6 +218,21 @@ void write(uint32_t ea, uint32_t value, int size) {
     st.last_value = value;
     if (size == 4) set_word(a, value), special_write(a, 4, value);
     else special_write(a, size, value);
+}
+
+uint32_t pending_interrupts() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return pi_cause() & get_word(0x0C003004) & 0xFFFF;
+}
+
+void tick() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    uint64_t now = micros();
+    if (now < g_next_vi_us) return;
+    g_next_vi_us = now + kFrameUs;
+    // Vertical retrace: raise display interrupt 0 if the game enabled it.
+    uint32_t w = get_word(0x0C002030);
+    if (w & 0x10000000u) set_word(0x0C002030, w | 0x80000000u);
 }
 
 std::vector<std::pair<uint32_t, MmioStats>> stats() {
