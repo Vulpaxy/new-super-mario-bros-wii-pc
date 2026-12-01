@@ -71,7 +71,7 @@ private:
     void fill(const void* tri, int row0, int row1, uint64_t& pixels);
     void prepare();  // per-draw state decoded from registers
     bool shade(const DrawState& s, int x, int y, float z, const float* attr);  // true if the pixel was written
-    const Texture* texture(int map);
+    std::shared_ptr<const Texture> texture(int map);
     void efb_copy(uint32_t trigger);
     void copy_to_texture(uint32_t trigger, int x0, int y0, int w, int h);
     void clear_efb(int x0, int y0, int w, int h);
@@ -85,7 +85,12 @@ private:
     std::vector<uint8_t> tmem_;
     std::vector<Rgba> color_;
     std::vector<uint32_t> depth_;
-    std::unordered_map<uint64_t, Texture> textures_;
+    struct TexEntry {
+        std::shared_ptr<const Texture> tex;
+        uint64_t gen = 0, hash = 0;  // checked against tex_gen_; hash of the source bytes
+    };
+    std::unordered_map<uint64_t, TexEntry> textures_;
+    uint64_t tex_gen_ = 1;  // bumped when texture memory may have changed
     GpuStats stats_;
     struct State;
     std::unique_ptr<State> st_;

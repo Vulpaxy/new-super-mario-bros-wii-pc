@@ -103,6 +103,20 @@ uint64_t fnv(uint64_t h, const void* data, size_t n) {
     return h;
 }
 
+// Fast content hash of texture bytes, 8 at a time.
+uint64_t hash_words(const uint8_t* p, size_t n) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0xFF51AFD7ED558CCDull;
+        h ^= h >> 29;
+    }
+    for (; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
 int cull_flip() {
     static const int v = [] {
         const char* e = std::getenv("NSMBW_CULL");
@@ -142,6 +156,7 @@ struct Stage {
     int chan;  // 0, 1, or -1 for zero
     int texcoord;
     const Gpu::Texture* tex;  // nullptr: no texture (reads as white)
+    std::shared_ptr<const Gpu::Texture> hold;  // keeps it alive until filled
     float ssize, tsize;
     int wrap_s, wrap_t;
     bool linear;
@@ -680,7 +695,7 @@ void Gpu::raster(const Sv& a, const Sv& b0, const Sv& c0, bool may_cull) {
 // Fills the triangles collected so far, from any number of draws, in order: on the
 // calling thread when they are small, otherwise spread over the worker threads by
 // rows. Called before anything that reads or depends on the EFB or on finished
-// drawing (copies, draw-done, tokens) and before textures are dropped.
+// drawing (copies, draw-done, tokens).
 void Gpu::flush() {
     State& s = *st_;
     if (s.tris.empty()) {
@@ -774,10 +789,8 @@ void Gpu::fill(const void* tri, int row0, int row1, uint64_t& pixels) {
 
 void Gpu::prepare() {
     State& st = *st_;
-    if (textures_.size() > 4096 || st.tris.size() > 50000 || st.batch.size() > 4096) {
-        flush();
-        if (textures_.size() > 4096) textures_.clear();  // nothing holds a texture now
-    }
+    if (st.tris.size() > 50000 || st.batch.size() > 4096) flush();
+    if (textures_.size() > 4096) textures_.clear();  // waiting draws hold their own textures
     DrawState& s = st.batch.emplace_back();
     st.cur = &s;
     const uint32_t gen = bp_[0x00];
@@ -873,9 +886,10 @@ void Gpu::prepare() {
             g.ain[j] = row * 4 + 3;
         }
         g.tex_swapped = !(g.tex_swap[0] == 0 && g.tex_swap[1] == 1 && g.tex_swap[2] == 2 && g.tex_swap[3] == 3);
-        g.tex = nullptr;
+        g.tex = nullptr, g.hold.reset();
         if (bits(tref, 6, 1)) {
-            g.tex = texture(map);
+            g.hold = texture(map);
+            g.tex = g.hold.get();
             if (g.tex && !g.tex->width) g.tex = nullptr;
             const uint32_t mode0 = bp_[0x80 + (map < 4 ? map : 0x20 + map - 4)];
             g.wrap_s = int(bits(mode0, 0, 2)), g.wrap_t = int(bits(mode0, 2, 2));
@@ -889,7 +903,7 @@ void Gpu::prepare() {
 // ---------------------------------------------------------------------------
 // Textures.
 
-const Gpu::Texture* Gpu::texture(int map) {
+std::shared_ptr<const Gpu::Texture> Gpu::texture(int map) {
     const int o = map < 4 ? map : 0x20 + map - 4;
     const uint32_t img0 = bp_[0x88 + o], img3 = bp_[0x94 + o], tlut = bp_[0x98 + o];
     const int w = int(bits(img0, 0, 10)) + 1, h = int(bits(img0, 10, 10)) + 1;
@@ -901,17 +915,27 @@ const Gpu::Texture* Gpu::texture(int map) {
     const uint32_t desc[4] = {addr, img0, paletted ? tlut : 0, 0};
     key = fnv(key, desc, sizeof desc);
     if (paletted) key = fnv(key, &tmem_[std::min<size_t>(tl_off, tmem_.size() - 2 * pal_entries)], 2 * pal_entries);
-    auto found = textures_.find(key);
-    if (found != textures_.end()) return &found->second;
-
-    Texture& t = textures_[key];
+    const Block bl = block_of(fmt);
+    const int bx_n = (w + bl.w - 1) / bl.w, by_n = (h + bl.h - 1) / bl.h;
+    const size_t bytes = size_t(bx_n) * size_t(by_n) * size_t(bl.bytes);
+    const uint8_t* src = memory ? memory(addr, uint32_t(bytes)) : nullptr;
+    // The game invalidates texture memory often (every frame); a texture whose
+    // bytes have not changed since it was decoded is used again.
+    TexEntry& e = textures_[key];
+    if (e.tex && e.gen == tex_gen_) return e.tex;
+    const uint64_t content = src ? hash_words(src, bytes) : 0;
+    if (e.tex && e.hash == content) {
+        e.gen = tex_gen_;
+        return e.tex;
+    }
+    // Draws still waiting to be filled keep the old version alive.
+    auto fresh = std::make_shared<Texture>();
+    e.tex = fresh, e.gen = tex_gen_, e.hash = content;
+    Texture& t = *fresh;
     ++stats_.textures_decoded;
     t.width = w, t.height = h;
     t.texels.assign(size_t(w) * h, Rgba{255, 0, 255, 255});
-    const Block bl = block_of(fmt);
-    const int bx_n = (w + bl.w - 1) / bl.w, by_n = (h + bl.h - 1) / bl.h;
-    const uint8_t* src = memory ? memory(addr, uint32_t(bx_n * by_n * bl.bytes)) : nullptr;
-    if (!src) return &t;
+    if (!src) return e.tex;
     auto pal = [&](uint32_t i) -> Rgba {
         size_t at = (size_t(tl_off) + 2 * size_t(i)) & (tmem_.size() - 2);
         uint32_t v = be16(&tmem_[at]);
@@ -985,7 +1009,7 @@ const Gpu::Texture* Gpu::texture(int map) {
                 break;  // unknown format: magenta
             }
         }
-    return &t;
+    return e.tex;
 }
 
 namespace {
@@ -1219,7 +1243,7 @@ void Gpu::bp(uint32_t cmd) {
     value = (bp_[reg] & ~bp_mask_) | (value & bp_mask_);
     bp_mask_ = 0xFFFFFF;
     // Copies, draw-done, tokens and texture invalidation see all drawing so far.
-    if (reg == 0x45 || reg == 0x47 || reg == 0x48 || reg == 0x52 || reg == 0x66) flush();
+    if (reg == 0x45 || reg == 0x47 || reg == 0x48 || reg == 0x52) flush();
     bp_[reg] = value;
     if (reg >= 0xE0 && reg <= 0xE7) {
         const int i = int(reg - 0xE0) / 2;
@@ -1239,8 +1263,8 @@ void Gpu::bp(uint32_t cmd) {
             if (const uint8_t* p = memory(src, bytes)) std::memcpy(&tmem_[dst], p, bytes);
         break;
     }
-    case 0x66:  // the game changed texture memory: decode again
-        textures_.clear();
+    case 0x66:  // the game may have changed texture memory: check textures again
+        ++tex_gen_;
         break;
     default:
         break;
@@ -1391,7 +1415,7 @@ void Gpu::copy_to_texture(uint32_t trigger, int x0, int y0, int w, int h) {
                 }
             }
         }
-    textures_.clear();  // a texture may have been drawn into
+    ++tex_gen_;  // a texture may have been drawn into
 }
 
 std::string Gpu::summary() const {

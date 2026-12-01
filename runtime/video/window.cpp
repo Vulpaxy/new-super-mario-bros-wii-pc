@@ -2,6 +2,7 @@
 
 #include "input.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -35,13 +36,14 @@ void convert(const uint8_t* xfb, int width, int height, int stride) {
         }
     }
     g_width = width, g_height = height;
-    // NSMBW_DUMP_FRAMES=<folder>: save every 120th frame (2 s) as a picture, for
+    // NSMBW_DUMP_FRAMES=<folder>: save every 120th frame (or NSMBW_DUMP_EVERY) as a picture, for
     // checking the renderer without watching the window. Pictures stay on this PC.
     static const char* dump = std::getenv("NSMBW_DUMP_FRAMES");
     static unsigned count = 0;
-    if (dump && count++ % 120 == 0) {
+    static const unsigned every = std::getenv("NSMBW_DUMP_EVERY") ? std::max(1, std::atoi(std::getenv("NSMBW_DUMP_EVERY"))) : 120;
+    if (dump && count++ % every == 0) {
         char name[64];
-        std::snprintf(name, sizeof name, "/frame_%05u.bmp", count / 120);
+        std::snprintf(name, sizeof name, "/frame_%05u.bmp", count / every);
         save_bmp((std::string(dump) + name).c_str());
     }
 }
