@@ -106,8 +106,9 @@ void close() {
 }
 
 void present(const uint8_t* xfb, int width, int height, int stride) {
-    if (!g_hwnd || width <= 0 || height <= 0) return;
-    convert(xfb, width, height, stride);
+    if (width <= 0 || height <= 0) return;
+    convert(xfb, width, height, stride);  // also without a window (--no-window, tests)
+    if (!g_hwnd) return;
     InvalidateRect(g_hwnd, nullptr, FALSE);
     UpdateWindow(g_hwnd);
 }
