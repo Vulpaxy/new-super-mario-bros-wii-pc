@@ -227,7 +227,9 @@ void write_spr(Context& ctx, uint32_t spr, uint32_t value) {
     if (spr == kSprDec) return write_decrementer(value);
     if (spr == kSprDmaL && (value & 2)) {
         // Locked-cache DMA (LCLoadBlocks / LCStoreBlocks): runs instantly.
-        uint32_t u = g_sprs[kSprDmaU], mem = u & ~0x1Fu, lc = value & ~0x1Fu;
+        // DMAU holds a physical address (0x0xxxxxxx MEM1, 0x1xxxxxxx MEM2): reach it
+        // through the cached mapping.
+        uint32_t u = g_sprs[kSprDmaU], mem = (u & ~0x1Fu) | 0x80000000u, lc = value & ~0x1Fu;
         uint32_t blocks = ((u & 0x1F) << 2) | ((value >> 2) & 3);
         if (!blocks) blocks = 128;
         for (uint32_t i = 0; i < blocks * 32; ++i) {
