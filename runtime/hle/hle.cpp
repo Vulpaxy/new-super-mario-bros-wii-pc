@@ -76,9 +76,23 @@ bool os_report(Context& c) {
     return true;
 }
 
+// OSPanic(file, line, fmt, ...): print and stop.
+bool os_panic(Context& c) {
+    std::string msg = guest_format(c, read_cstring(c, c.gpr[5]), 6);
+    std::fprintf(stderr, "[game] PANIC in \"%s\" line %u: %s\n", read_cstring(c, c.gpr[3]).c_str(), c.gpr[4], msg.c_str());
+    halt_forever(c, c.lr);
+}
+
+// Cache maintenance has no meaning on PC.
+bool no_op(Context&) { return true; }
+
 const std::unordered_map<std::string, Handler>& handlers_by_name() {
     static const std::unordered_map<std::string, Handler> m = {
         {"OSReport", os_report},
+        {"OSPanic", os_panic},
+        {"DCFlushRange", no_op},
+        {"DCStoreRange", no_op},
+        {"DCInvalidateRange", no_op},
     };
     return m;
 }

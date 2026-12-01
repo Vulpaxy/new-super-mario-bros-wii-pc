@@ -107,6 +107,13 @@ void setup_low_memory(ppc::Context& ctx, const fs::path& game) {
     put32(ctx, 0x80003118, ppc::kMem2Size);
     put32(ctx, 0x8000311C, ppc::kMem2Size);
     put32(ctx, 0x80003120, 0x93400000);  // end of usable MEM2
+    put32(ctx, 0x80003124, 0x90000800);  // MEM2 arena lo
+    put32(ctx, 0x80003128, 0x933E0000);  // MEM2 arena hi
+    put32(ctx, 0x80003130, 0x933E0000);  // IPC buffer lo
+    put32(ctx, 0x80003134, 0x93400000);  // IPC buffer hi
+    put32(ctx, 0x80003138, 0x00000011);  // Hollywood version
+    put32(ctx, 0x80003140, 0x00380000);  // IOS version (IOS56)
+    put32(ctx, 0x80003188, 0x00380000);  // IOS version the game asked for
 }
 
 }  // namespace

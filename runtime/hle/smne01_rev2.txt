@@ -1,3 +1,8 @@
 # High-level replacements for New Super Mario Bros. Wii, USA rev 2 (SMNE01).
 # ADDRESS  NAME   (addresses only; no game code)
 8015F730 OSReport
+801AD4E0 OSPanic
+801AD8A0 OSPanic
+801AC470 DCFlushRange
+801AC4A0 DCStoreRange
+801AC560 DCInvalidateRange
