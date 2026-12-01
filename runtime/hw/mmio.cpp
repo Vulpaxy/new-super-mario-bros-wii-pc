@@ -17,6 +17,8 @@ namespace {
 std::map<uint32_t, uint32_t> g_regs;          // keyed by 4-byte-aligned physical address
 std::map<uint32_t, MmioStats> g_stats;        // keyed by exact physical address
 std::mutex g_mutex;
+bool g_dsp_mail_valid = false;               // DSP->CPU mailbox has unread mail
+uint32_t g_dsp_mail = 0x8071FEED;            // what the DSP's boot code sends
 const auto g_start = std::chrono::steady_clock::now();
 
 uint64_t micros() {
@@ -55,8 +57,8 @@ bool special_read(uint32_t a, int size, uint32_t& out) {
     switch (a & ~1u) {
     case 0x0C003024: out = 0x00000003; break;  // PI reset code: running
     case 0x0C00302C: out = 0x246500B1; break;  // PI: Hollywood revision
-    case 0x0C005004: out = 0x8071; break;      // DSP->CPU mail high: mail present (init ack)
-    case 0x0C005006: out = 0xFEED; break;      // DSP->CPU mail low
+    case 0x0C005004: out = (g_dsp_mail >> 16) & (g_dsp_mail_valid ? 0xFFFF : 0x7FFF); break;  // bit 15: mail valid
+    case 0x0C005006: out = g_dsp_mail & 0xFFFF; g_dsp_mail_valid = false; break;  // reading low half acks
     case 0x0C005000: out = 0x0000; break;      // CPU->DSP mail high: DSP has read it
     case 0x0C00502A: out = 0x0000; break;      // ARAM DMA count: done
     case 0x0C00202C: case 0x0C00202E: {         // VI current position (line / pixel)
@@ -100,8 +102,14 @@ void special_write(uint32_t a, int size, uint32_t v) {
         uint16_t irq = kCsrAidInt | kCsrArInt | kCsrDspInt;
         uint16_t kept_irq = old & irq & ~(nv & irq);
         nv = uint16_t((nv & ~irq) | kept_irq);
-        nv &= ~(kCsrRes | kCsrDma | kCsrInit);
+        nv &= ~(kCsrRes | kCsrDma | kCsrInit | 0x0400);
+        if ((old & kCsrHalt) && !(nv & kCsrHalt)) g_dsp_mail_valid = true;  // DSP starts: sends init mail
         write16_raw(kDspCsr, nv);
+        return;
+    }
+    if ((a & ~1u) == 0x0C00502A) {  // ARAM DMA count low half: start (and instantly finish) the transfer
+        write16_raw(0x0C00502A, 0);
+        write16_raw(kDspCsr, read16_raw(kDspCsr) | kCsrArInt);
         return;
     }
     if (size == 2) write16_raw(a, uint16_t(v));

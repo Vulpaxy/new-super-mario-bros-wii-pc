@@ -31,6 +31,11 @@ uint32_t read_spr(Context& ctx, uint32_t spr);               // hardware SPRs (H
 void write_spr(Context& ctx, uint32_t spr, uint32_t value);
 uint32_t read_timebase(Context& ctx, int upper);
 
+// The game branched to itself ("b ."): it has stopped on purpose, usually after an error report.
+[[noreturn]] void halt_forever(Context& ctx, uint32_t addr);
+// High-level replacement for a game function listed in the HLE table. Returns true if handled.
+bool hle_dispatch(Context& ctx, uint32_t addr);
+
 // Hardware registers (0xCC000000 / 0xCD000000 and their cached mirrors).
 uint32_t mmio_read(Context& ctx, uint32_t ea, int size);
 void mmio_write(Context& ctx, uint32_t ea, uint32_t value, int size);
@@ -63,6 +68,12 @@ struct FunctionEntry {
 // Sorted table emitted by the recompiler, used by call_indirect.
 extern const FunctionEntry kFunctionTable[];
 extern const uint32_t kFunctionCount;
+// Functions the runtime replaces (address, name), terminated by {0, nullptr}.
+struct HleEntry {
+    uint32_t address;
+    const char* name;
+};
+extern const HleEntry kHleTable[];
 // Runtime hook: the recompiled function at target (bctr/bctrl/blrl and unknown branches).
 Function lookup_function(Context& ctx, uint32_t target);
 inline void call_indirect(Context& ctx, uint32_t target) { lookup_function(ctx, target)(ctx); }

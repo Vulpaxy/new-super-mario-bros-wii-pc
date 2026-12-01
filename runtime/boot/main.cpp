@@ -25,6 +25,11 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 #include "dol_loader.h"
 #include "mmio.h"
 #include "ppc_context.h"
@@ -137,6 +142,12 @@ uint8_t* translate_slow(Context& ctx, uint32_t ea) {
     return g_scratch.data() + (ea & 0xFFFC);
 }
 
+void halt_forever(Context& ctx, uint32_t addr) {
+    char why[96];
+    std::snprintf(why, sizeof why, "game halted itself at %08X (b .), usually after printing an error", addr);
+    stop(ctx, why);
+}
+
 uint32_t mmio_read(Context&, uint32_t ea, int size) { return hw::read(ea, size); }
 void mmio_write(Context&, uint32_t ea, uint32_t value, int size) { hw::write(ea, value, size); }
 
@@ -189,6 +200,17 @@ int main(int argc, char** argv) {
     ctx.gpr[1] = 0x816FFFF0;  // provisional stack until the game sets its own
     std::fprintf(stderr, "booting %s at %08X (%u recompiled functions)\n", game.string().c_str(), entry,
                  ppc::kFunctionCount);
+#ifdef _WIN32
+    // A host crash inside recompiled code: print the trace and registers instead of vanishing.
+    SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* info) -> LONG {
+        char why[96];
+        std::snprintf(why, sizeof why, "host exception %08lX at %p", info->ExceptionRecord->ExceptionCode,
+                      info->ExceptionRecord->ExceptionAddress);
+        report(why);
+        std::fflush(stderr);
+        return EXCEPTION_EXECUTE_HANDLER;
+    });
+#endif
     if (watchdog > 0) {
         std::thread([watchdog] {
             std::this_thread::sleep_for(std::chrono::seconds(watchdog));

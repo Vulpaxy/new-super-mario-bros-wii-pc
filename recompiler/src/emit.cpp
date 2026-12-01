@@ -417,6 +417,8 @@ EmitResult emit_instruction(uint32_t addr, uint32_t raw, const EmitEnv& env) {
         uint32_t t;
         branch_target(addr, raw, t);
         if (raw & 1) return ok("bl", call(t, addr + 4, env));
+        // "b ." is how the game halts itself on a fatal error; an empty C++ loop would be UB.
+        if (t == addr) return ok("b.", fmt("ppc::halt_forever(ctx, %s);", hex(addr).c_str()));
         if (inside(t, env)) return ok("b", "goto " + label(t) + ";");
         return ok("b", tail_jump(t, env));
     }
@@ -502,7 +504,7 @@ EmitResult emit_instruction(uint32_t addr, uint32_t raw, const EmitEnv& env) {
         static const char* names[] = {"psq_l", "psq_lu", "", "", "psq_st", "psq_stu"};
         return load_store(names[f.op() - 56], d, a, ea, upd, act);
     }
-    case 17: return unimpl(addr, raw, "sc");
+    case 17: return ok("sc", "/* sc: the Wii OS uses it only as a sync barrier */");
     case 3: return unimpl(addr, raw, "twi");
     default: break;
     }

@@ -1,0 +1,3 @@
+# High-level replacements for New Super Mario Bros. Wii, USA rev 2 (SMNE01).
+# ADDRESS  NAME   (addresses only; no game code)
+8015F730 OSReport

@@ -1,0 +1,105 @@
+// High-level replacements for game/SDK functions listed in runtime/hle/*.txt.
+// The recompiler puts `if (ppc::hle_dispatch(ctx, addr)) return;` at the top of
+// each listed function; handlers here run instead of the recompiled body.
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+
+#include "ppc_context.h"
+
+namespace ppc {
+namespace {
+
+using Handler = bool (*)(Context&);
+
+std::string read_cstring(Context& c, uint32_t ea, size_t max = 4096) {
+    std::string s;
+    for (size_t i = 0; i < max; ++i) {
+        char ch = char(read8(c, ea + uint32_t(i)));
+        if (!ch) break;
+        s += ch;
+    }
+    return s;
+}
+
+// printf for guest varargs: integer args in r4..r10 then the stack, doubles in f1..f8.
+std::string guest_format(Context& c, const std::string& fmt, int first_gpr) {
+    std::string out;
+    int gpr = first_gpr, fpr = 1;
+    uint32_t stack = c.gpr[1] + 8;
+    auto next_int = [&]() -> uint32_t {
+        if (gpr <= 10) return c.gpr[gpr++];
+        uint32_t v = read32(c, stack);
+        stack += 4;
+        return v;
+    };
+    auto next_double = [&]() -> double { return fpr <= 8 ? c.fpr[fpr++] : 0.0; };
+    for (size_t i = 0; i < fmt.size(); ++i) {
+        if (fmt[i] != '%') {
+            out += fmt[i];
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < fmt.size() && std::strchr("-+ #0123456789.lhz", fmt[j])) ++j;
+        if (j >= fmt.size()) break;
+        std::string spec = fmt.substr(i, j - i + 1);
+        for (const char* mod : {"l", "h", "z"}) {
+            for (size_t p; (p = spec.find(mod)) != std::string::npos;) spec.erase(p, 1);
+        }
+        char conv = fmt[j], buf[512];
+        switch (conv) {
+        case '%': out += '%'; break;
+        case 'd': case 'i': std::snprintf(buf, sizeof buf, spec.c_str(), int32_t(next_int())); out += buf; break;
+        case 'u': case 'x': case 'X': case 'o': case 'c':
+            std::snprintf(buf, sizeof buf, spec.c_str(), next_int()); out += buf; break;
+        case 'p': std::snprintf(buf, sizeof buf, "0x%08X", next_int()); out += buf; break;
+        case 's': {
+            std::string s = read_cstring(c, next_int());
+            std::snprintf(buf, sizeof buf, spec.c_str(), s.c_str());
+            out += buf;
+            break;
+        }
+        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G':
+            std::snprintf(buf, sizeof buf, spec.c_str(), next_double()); out += buf; break;
+        default: out += spec; break;
+        }
+        i = j;
+    }
+    return out;
+}
+
+bool os_report(Context& c) {
+    std::string msg = guest_format(c, read_cstring(c, c.gpr[3]), 4);
+    std::fprintf(stderr, "[game] %s", msg.c_str());
+    if (msg.empty() || msg.back() != '\n') std::fputc('\n', stderr);
+    return true;
+}
+
+const std::unordered_map<std::string, Handler>& handlers_by_name() {
+    static const std::unordered_map<std::string, Handler> m = {
+        {"OSReport", os_report},
+    };
+    return m;
+}
+
+const std::unordered_map<uint32_t, Handler>& handlers_by_address() {
+    static const std::unordered_map<uint32_t, Handler> m = [] {
+        std::unordered_map<uint32_t, Handler> r;
+        for (const HleEntry* e = kHleTable; e->name; ++e) {
+            auto it = handlers_by_name().find(e->name);
+            if (it != handlers_by_name().end()) r[e->address] = it->second;
+        }
+        return r;
+    }();
+    return m;
+}
+
+}  // namespace
+
+bool hle_dispatch(Context& ctx, uint32_t addr) {
+    auto it = handlers_by_address().find(addr);
+    return it != handlers_by_address().end() && it->second(ctx);
+}
+
+}  // namespace ppc

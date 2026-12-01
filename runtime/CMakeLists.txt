@@ -6,7 +6,7 @@ option(NSMBW_TRACE "Record every recompiled function call (slower; for debugging
 
 if(NSMBW_GENERATED_DIR)
   file(GLOB NSMBW_GENERATED_SOURCES CONFIGURE_DEPENDS "${NSMBW_GENERATED_DIR}/*.cpp")
-  add_executable(nsmbw boot/main.cpp cpu/dol_loader.cpp hw/mmio.cpp ${NSMBW_GENERATED_SOURCES})
+  add_executable(nsmbw boot/main.cpp cpu/dol_loader.cpp hw/mmio.cpp hle/hle.cpp ${NSMBW_GENERATED_SOURCES})
   target_include_directories(nsmbw PRIVATE cpu hw "${NSMBW_GENERATED_DIR}")
   if(NSMBW_TRACE)
     target_compile_definitions(nsmbw PRIVATE PPC_ENABLE_TRACE)

@@ -27,7 +27,7 @@ Your own Dolphin install does the decrypting (`DolphinTool extract`), so this pr
 ## Recompiling
 
 ```
-nsmbw-recomp build\game\sys\main.dol build\recomp [--symbols symbols.txt]
+nsmbw-recomp build\game\sys\main.dol build\recomp --hle runtime\hle\smne01_rev2.txt [--symbols symbols.txt]
 ```
 
 Writes C++ for every function it finds (entry point, `bl` targets and any addresses in the optional symbol file) plus `coverage.txt`, which lists the instructions not translated yet. Paired-single math (`ps_*`, `psq_*`) is the next big piece.
