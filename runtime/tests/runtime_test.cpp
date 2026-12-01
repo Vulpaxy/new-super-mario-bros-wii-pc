@@ -196,6 +196,33 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < 9; ++i) ppc::write8(ctx, path + uint32_t(i), uint8_t("/dev/xyz"[i]));
     ppc::write32(ctx, req, 1), ppc::write32(ctx, req + 0xC, path);
     CHECK(ipc(req) == -6);
+
+    // Bluetooth: a pending event read is answered by the HCI command that follows.
+    const char bt[] = "/dev/usb/oh1/57e/305";
+    for (size_t i = 0; i < sizeof bt; ++i) ppc::write8(ctx, path + uint32_t(i), uint8_t(bt[i]));
+    ppc::write32(ctx, req, 1), ppc::write32(ctx, req + 0xC, path);
+    int32_t bt_fd = ipc(req);
+    CHECK(bt_fd >= 0);
+    const uint32_t read_req = 0x93000400, vec = 0x93000500, ep = 0x93000600, evbuf = 0x93000700, cmdbuf = 0x93000800;
+    ppc::write8(ctx, ep, 0x81);
+    ppc::write32(ctx, vec, ep), ppc::write32(ctx, vec + 4, 1), ppc::write32(ctx, vec + 8, ep), ppc::write32(ctx, vec + 12, 2);
+    ppc::write32(ctx, vec + 16, evbuf), ppc::write32(ctx, vec + 20, 0x40);
+    ppc::write32(ctx, read_req, 7), ppc::write32(ctx, read_req + 8, uint32_t(bt_fd)), ppc::write32(ctx, read_req + 0xC, 2);
+    ppc::write32(ctx, read_req + 0x10, 2), ppc::write32(ctx, read_req + 0x14, 1), ppc::write32(ctx, read_req + 0x18, vec);
+    CHECK(!ios::execute(read_req & 0x3FFFFFFF));  // waits for an event
+    const uint32_t ctl_vec = 0x93000900;
+    for (int i = 0; i < 6; ++i) ppc::write32(ctx, ctl_vec + 8 * i, ep), ppc::write32(ctx, ctl_vec + 8 * i + 4, 1);
+    ppc::write32(ctx, ctl_vec + 48, cmdbuf), ppc::write32(ctx, ctl_vec + 52, 3);
+    ppc::write8(ctx, cmdbuf, 0x03), ppc::write8(ctx, cmdbuf + 1, 0x0C), ppc::write8(ctx, cmdbuf + 2, 0);  // HCI Reset
+    ppc::write32(ctx, req, 7), ppc::write32(ctx, req + 8, uint32_t(bt_fd)), ppc::write32(ctx, req + 0xC, 0);
+    ppc::write32(ctx, req + 0x10, 6), ppc::write32(ctx, req + 0x14, 1), ppc::write32(ctx, req + 0x18, ctl_vec);
+    CHECK(ios::execute(req & 0x3FFFFFFF));
+    std::vector<uint32_t> done;
+    ios::take_completed(done);
+    CHECK(done.size() == 1 && done[0] == (read_req & 0x3FFFFFFF));
+    CHECK(ppc::read32(ctx, read_req + 4) == 6);  // event length
+    CHECK(ppc::read8(ctx, evbuf) == 0x0E && ppc::read8(ctx, evbuf + 3) == 0x03 && ppc::read8(ctx, evbuf + 4) == 0x0C);
+
     fs::remove_all(game);
     std::printf("ios ok\n");
     return 0;

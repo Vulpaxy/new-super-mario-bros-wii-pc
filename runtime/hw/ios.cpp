@@ -1,6 +1,7 @@
 #include "ios.h"
 
 #include <cstdio>
+#include <deque>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -55,6 +56,16 @@ void fill(uint32_t addr, uint32_t len, uint8_t v) {
 struct Buf {
     uint32_t addr, len;
 };
+
+std::deque<uint32_t> g_completed;  // requests answered after they were left pending
+void finish_later(uint32_t req, int32_t result) {
+    uint32_t cmd = rd32(req);
+    wr32(req + 4, uint32_t(result));
+    wr32(req + 8, cmd);
+    wr32(req, 8);
+    g_completed.push_back(req);
+}
+uint32_t g_current_req = 0;  // the request being executed (for devices that answer later)
 
 // One log line per (device, command) the first few times, so new requests stand out.
 void log_once(const std::string& dev, const char* kind, uint32_t cmd, int32_t result) {
@@ -326,6 +337,76 @@ struct FsDev : Handle {
     }
 };
 
+// The Wii's Bluetooth controller, a USB device (/dev/usb/oh1/57e/305) that speaks HCI.
+// For now it is a controller with no remotes nearby: HCI commands succeed and the
+// game's Bluetooth stack can finish starting. Input will be fed in above this layer.
+struct Bluetooth : Handle {
+    std::string name() const override { return "/dev/usb/oh1/57e/305"; }
+    std::deque<std::vector<uint8_t>> events;  // HCI events waiting for the game to read
+    std::deque<std::pair<uint32_t, Buf>> event_reads;  // pending reads of the event endpoint
+
+    void event(std::vector<uint8_t> e) {
+        events.push_back(std::move(e));
+        pump();
+    }
+    void pump() {
+        while (!events.empty() && !event_reads.empty()) {
+            auto [req, buf] = event_reads.front();
+            event_reads.pop_front();
+            auto& e = events.front();
+            uint32_t n = std::min<uint32_t>(uint32_t(e.size()), buf.len);
+            if (uint8_t* p = mem(buf.addr, n)) std::memcpy(p, e.data(), n);
+            events.pop_front();
+            finish_later(req, int32_t(n));
+        }
+    }
+    void command_complete(uint16_t opcode, std::vector<uint8_t> params) {
+        std::vector<uint8_t> e = {0x0E, 0, 1, uint8_t(opcode), uint8_t(opcode >> 8), 0x00};  // status: success
+        e.insert(e.end(), params.begin(), params.end());
+        e[1] = uint8_t(e.size() - 2);
+        event(std::move(e));
+    }
+    void hci_command(const uint8_t* p, uint32_t len) {
+        if (len < 3) return;
+        uint16_t op = uint16_t(p[0] | p[1] << 8);
+        log_once(name(), "hci", op, 0);
+        switch (op) {
+        case 0x1009: command_complete(op, {0x11, 0x22, 0x33, 0x44, 0x09, 0x00}); break;           // Read BD_ADDR
+        case 0x1001: command_complete(op, {0x03, 0xA7, 0x40, 0x03, 0x0F, 0x00, 0x0E, 0x43}); break;  // Local version
+        case 0x1003: command_complete(op, {0xBC, 0x02, 0x04, 0x38, 0x08, 0x00, 0x00, 0x00}); break;  // Local features
+        case 0x1005: command_complete(op, {0x53, 0x01, 0x40, 0x0A, 0x00, 0x00, 0x00}); break;        // Buffer sizes
+        case 0x0C12: command_complete(op, {0x00, 0x00}); break;                                    // Delete stored link key
+        case 0x0C0D: command_complete(op, {0x00, 0x00, 0x00, 0x00}); break;                        // Read stored link key
+        case 0x0C14: command_complete(op, std::vector<uint8_t>(248, 0)); break;                    // Read local name
+        case 0x0401:  // Inquiry: accepted, then finds nothing
+            event({0x0F, 4, 0x00, 1, uint8_t(op), uint8_t(op >> 8)});
+            event({0x01, 1, 0x00});
+            break;
+        default: command_complete(op, {}); break;  // settings writes and vendor commands: success
+        }
+    }
+    Result ioctlv(uint32_t cmd, const std::vector<Buf>& in, const std::vector<Buf>& io) override {
+        if (cmd == 0 && in.size() >= 5 && !io.empty()) {  // control message: an HCI command
+            uint32_t len = std::min<uint32_t>(io[0].len, 0x200);
+            if (uint8_t* p = mem(io[0].addr, len)) hci_command(p, len);
+            return int32_t(len);
+        }
+        if ((cmd == 1 || cmd == 2) && !in.empty() && !io.empty()) {  // bulk / interrupt transfer
+            uint8_t* ep = mem(in[0].addr, 1);
+            uint8_t endpoint = ep ? *ep : 0;
+            log_once(name(), cmd == 1 ? "bulk" : "intr", endpoint, 0);
+            if (endpoint == 0x81) {  // HCI events
+                event_reads.push_back({g_current_req, io[0]});
+                pump();
+                return std::nullopt;
+            }
+            if (endpoint == 0x02) return int32_t(io[0].len);  // ACL data out: nobody to send to
+            return std::nullopt;                             // ACL data in: nothing will arrive
+        }
+        return Handle::ioctlv(cmd, in, io);
+    }
+};
+
 std::map<int32_t, std::unique_ptr<Handle>> g_fds;
 
 int32_t open_path(const std::string& path, uint32_t mode) {
@@ -334,6 +415,7 @@ int32_t open_path(const std::string& path, uint32_t mode) {
     else if (path == "/dev/es") h = std::make_unique<Es>();
     else if (path == "/dev/fs") h = std::make_unique<FsDev>();
     else if (path.rfind("/dev/stm/", 0) == 0) h = std::make_unique<Stm>(path);
+    else if (path == "/dev/usb/oh1/57e/305") h = std::make_unique<Bluetooth>();
     else if (path.rfind("/dev/", 0) == 0) return kNoEntry;
     else {
         fs::path p = host_path(path);
@@ -453,10 +535,16 @@ bool init(uint8_t* mem1, uint8_t* mem2, const fs::path& game, const fs::path& na
     return true;
 }
 
+void take_completed(std::vector<uint32_t>& out) {
+    out.assign(g_completed.begin(), g_completed.end());
+    g_completed.clear();
+}
+
 bool execute(uint32_t req) {
     const uint32_t cmd = rd32(req), fd = rd32(req + 8);
     auto arg = [&](int i) { return rd32(req + 0x0C + 4 * i); };
     Result r = kOk;
+    g_current_req = req;
     Handle* h = g_fds.count(int32_t(fd)) ? g_fds[int32_t(fd)].get() : nullptr;
     switch (cmd) {
     case 1: {  // open(path, mode)

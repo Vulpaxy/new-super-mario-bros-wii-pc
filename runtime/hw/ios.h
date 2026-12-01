@@ -7,6 +7,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <vector>
 
 namespace ios {
 
@@ -17,5 +18,8 @@ bool init(uint8_t* mem1, uint8_t* mem2, const std::filesystem::path& game, const
 // Runs the request at physical address `req`. Returns true if a reply was written
 // (and should be signalled), false if the request stays pending, as some do forever.
 bool execute(uint32_t req);
+
+// Requests left pending earlier that have since been answered (oldest first).
+void take_completed(std::vector<uint32_t>& out);
 
 }  // namespace ios

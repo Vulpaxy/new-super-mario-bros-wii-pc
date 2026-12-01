@@ -80,6 +80,9 @@ uint32_t hollywood_flags() {
 }
 // Hand the next finished request back once the PPC has cleared the previous one.
 void ipc_update() {
+    std::vector<uint32_t> done;
+    ios::take_completed(done);
+    g_ipc.replies.insert(g_ipc.replies.end(), done.begin(), done.end());
     if (!g_ipc.y1 && !g_ipc.y2 && !g_ipc.replies.empty()) {
         g_ipc.armmsg = g_ipc.replies.front();
         g_ipc.replies.pop_front();
@@ -92,7 +95,11 @@ void ipc_ctrl_write(uint32_t v) {
     if (v & 0x02) g_ipc.y2 = false;  // acknowledgement taken
     if (v & 0x04) g_ipc.y1 = false;  // reply taken
     if (v & 0x01) {                  // execute the request at PPCMSG
-        if (ios::execute(g_ipc.ppcmsg)) g_ipc.replies.push_back(g_ipc.ppcmsg);
+        bool now = ios::execute(g_ipc.ppcmsg);
+        std::vector<uint32_t> done;  // earlier requests this one completed (e.g. events it produced)
+        ios::take_completed(done);
+        if (now) g_ipc.replies.push_back(g_ipc.ppcmsg);
+        g_ipc.replies.insert(g_ipc.replies.end(), done.begin(), done.end());
         g_ipc.y2 = true;
         return;  // the reply follows once the acknowledgement is cleared
     }
