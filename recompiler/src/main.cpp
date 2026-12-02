@@ -1,0 +1,262 @@
+// nsmbw-recomp: statically recompiles a DOL's PowerPC code into C++.
+//
+//   nsmbw-recomp <main.dol> <output dir> [--symbols <file>] [--chunk <n>]
+//
+// Output (generated from the user's own game, never redistributed):
+//   recomp.h            declarations of every recompiled function
+//   funcs_NNN.cpp       function bodies
+//   table.cpp           address -> function table for indirect calls
+//   coverage.txt        which instructions are not translated yet, by count
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "dol.h"
+#include "emit.h"
+
+namespace fs = std::filesystem;
+using namespace recomp;
+
+namespace {
+
+struct Function {
+    uint32_t start, end;
+    std::string name;
+};
+
+// Symbol file: one "ADDRESS [name]" per line (hex, optional 0x). '#' starts a comment.
+void load_symbols(const std::string& path, std::map<uint32_t, std::string>& out) {
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+        auto hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        std::istringstream ss(line);
+        std::string addr, name;
+        if (!(ss >> addr)) continue;
+        ss >> name;
+        out[uint32_t(std::stoul(addr, nullptr, 16))] = name;
+    }
+}
+
+std::vector<Function> discover(const Dol& dol, const std::map<uint32_t, std::string>& symbols) {
+    std::set<uint32_t> starts;
+    starts.insert(dol.entry);
+    for (auto& [a, n] : symbols)
+        if (dol.text_section_for(a)) starts.insert(a);
+    for (const auto& s : dol.sections) {
+        if (!s.is_text) continue;
+        starts.insert(s.address);
+        for (uint32_t off = 0; off + 4 <= s.data.size(); off += 4) {
+            uint32_t addr = s.address + off, raw, t;
+            dol.text_word(addr, raw);
+            if ((raw >> 26) == 18 && (raw & 1) && branch_target(addr, raw, t) && dol.text_section_for(t) && !(t & 3))
+                starts.insert(t);
+        }
+    }
+    // Branches (not calls) that leave the function they sit in are tail calls into
+    // another function: add their targets and repeat until nothing changes.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto it = starts.begin(); it != starts.end(); ++it) {
+            const Section* s = dol.text_section_for(*it);
+            if (!s) continue;
+            uint32_t sec_end = s->address + uint32_t(s->data.size());
+            auto next = std::next(it);
+            uint32_t end = (next != starts.end() && *next < sec_end) ? *next : sec_end;
+            for (uint32_t a = *it; a < end; a += 4) {
+                uint32_t raw, t;
+                if (!dol.text_word(a, raw)) continue;
+                uint32_t op = raw >> 26;
+                bool is_branch = (op == 18 || op == 16) && !(raw & 1);
+                if (is_branch && branch_target(a, raw, t) && (t < *it || t >= end) && !(t & 3) &&
+                    dol.text_section_for(t) && starts.insert(t).second)
+                    changed = true;
+            }
+        }
+    }
+
+    std::vector<Function> out;
+    for (auto it = starts.begin(); it != starts.end(); ++it) {
+        const Section* s = dol.text_section_for(*it);
+        if (!s) continue;
+        uint32_t sec_end = s->address + uint32_t(s->data.size());
+        auto next = std::next(it);
+        uint32_t end = (next != starts.end() && *next < sec_end) ? *next : sec_end;
+        auto sym = symbols.find(*it);
+        out.push_back({*it, end, sym != symbols.end() ? sym->second : ""});
+    }
+    return out;
+}
+
+// Words in data sections that point into code: candidate jump-table targets.
+std::set<uint32_t> code_pointers_in_data(const Dol& dol) {
+    std::set<uint32_t> out;
+    for (const auto& s : dol.sections) {
+        if (s.is_text) continue;
+        for (size_t off = 0; off + 4 <= s.data.size(); off += 4) {
+            uint32_t v = (uint32_t(s.data[off]) << 24) | (uint32_t(s.data[off + 1]) << 16) |
+                         (uint32_t(s.data[off + 2]) << 8) | s.data[off + 3];
+            if (!(v & 3) && dol.text_section_for(v)) out.insert(v);
+        }
+    }
+    return out;
+}
+
+std::string fn_name(uint32_t a) {
+    char b[16];
+    std::snprintf(b, sizeof b, "f_%08X", a);
+    return b;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::vector<std::string> pos;
+    std::string symbols_path;
+    size_t chunk = 2000;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--symbols" && i + 1 < argc) symbols_path = argv[++i];
+        else if (a == "--chunk" && i + 1 < argc) chunk = std::max<size_t>(1, std::stoul(argv[++i]));
+        else pos.push_back(a);
+    }
+    if (pos.size() != 2) {
+        std::fprintf(stderr, "usage: nsmbw-recomp <main.dol> <output dir> [--symbols <file>] [--chunk <n>]\n");
+        return 2;
+    }
+    Dol dol;
+    std::string err;
+    if (!dol.load(pos[0], err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+    std::map<uint32_t, std::string> symbols;
+    if (!symbols_path.empty()) load_symbols(symbols_path, symbols);
+
+    auto funcs = discover(dol, symbols);
+    std::set<uint32_t> func_starts;
+    for (auto& f : funcs) func_starts.insert(f.start);
+    auto data_ptrs = code_pointers_in_data(dol);
+
+    fs::path out = pos[1];
+    std::error_code ec;
+    fs::create_directories(out, ec);
+    {
+        std::ofstream h(out / "recomp.h");
+        h << "// Generated by nsmbw-recomp from your own game. Do not redistribute.\n#pragma once\n"
+             "#include \"ppc_context.h\"\n\n";
+        for (auto& f : funcs) h << "void " << fn_name(f.start) << "(ppc::Context& ctx);\n";
+    }
+
+    std::map<std::string, uint64_t> missing;
+    uint64_t total = 0, handled = 0, padding = 0;
+    EmitEnv env;
+    env.is_function = [&](uint32_t a) { return func_starts.count(a) > 0; };
+
+    for (size_t c = 0; c * chunk < funcs.size(); ++c) {
+        char name[32];
+        std::snprintf(name, sizeof name, "funcs_%03zu.cpp", c);
+        std::ofstream o(out / name);
+        o << "// Generated by nsmbw-recomp from your own game. Do not redistribute.\n"
+             "#include \"recomp.h\"\n#include <cmath>\n#include <cstring>\n#include <climits>\n\n"
+             "#if defined(__GNUC__)\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n#endif\n\n";
+        for (size_t i = c * chunk; i < std::min(funcs.size(), (c + 1) * chunk); ++i) {
+            const auto& fn = funcs[i];
+            env.func_start = fn.start;
+            env.func_end = fn.end;
+            // Labels: direct branch targets and jump-table entries inside this function.
+            std::set<uint32_t> labels;
+            for (uint32_t a = fn.start; a < fn.end; a += 4) {
+                uint32_t raw, t;
+                if (dol.text_word(a, raw) && ((raw >> 26) == 16 || ((raw >> 26) == 18 && !(raw & 1))) &&
+                    branch_target(a, raw, t) && t >= fn.start && t < fn.end)
+                    labels.insert(t);
+            }
+            std::vector<uint32_t> table_targets;
+            for (auto it = data_ptrs.lower_bound(fn.start); it != data_ptrs.end() && *it < fn.end; ++it) {
+                labels.insert(*it);
+                table_targets.push_back(*it);
+            }
+
+            std::ostringstream body;
+            bool uses_dispatch = false;
+            uint32_t last_raw = 0;
+            for (uint32_t a = fn.start; a < fn.end; a += 4) {
+                uint32_t raw = 0;
+                dol.text_word(a, raw);
+                char lbl[24];
+                std::snprintf(lbl, sizeof lbl, "L_%08X:\n", a);
+                if (labels.count(a)) body << lbl;
+                if (raw == 0) {  // alignment padding between functions
+                    ++padding;
+                    continue;
+                }
+                last_raw = raw;
+                EmitResult r = emit_instruction(a, raw, env);
+                ++total;
+                if (r.handled) ++handled;
+                else ++missing[r.mnemonic];
+                if (r.code.find("bctr_dispatch_") != std::string::npos) uses_dispatch = true;
+                char addr[16];
+                std::snprintf(addr, sizeof addr, "%08X", a);
+                body << "    " << r.code << " // " << addr << "\n";
+            }
+            // Falling off the end continues into the next function, unless the last
+            // instruction was an unconditional blr / b / bctr.
+            uint32_t lop = last_raw >> 26;
+            bool ends_flow = last_raw == 0x4E800020 || last_raw == 0x4E800420 || (lop == 18 && !(last_raw & 1)) ||
+                             (lop == 16 && ((last_raw >> 21) & 0x14) == 0x14 && !(last_raw & 1));
+            if (!ends_flow) {
+                if (func_starts.count(fn.end)) body << "    " << fn_name(fn.end) << "(ctx); return;\n";
+                else body << "    return;\n";
+            }
+            if (uses_dispatch) {
+                body << "bctr_dispatch_:\n    switch (ctx.ctr) {\n";
+                for (uint32_t t : table_targets)
+                {
+                    char cs[64];
+                    std::snprintf(cs, sizeof cs, "    case 0x%08Xu: goto L_%08X;\n", t, t);
+                    body << cs;
+                }
+                body << "    default: ppc::call_indirect(ctx, ctx.ctr); return;\n    }\n";
+            }
+
+            if (!fn.name.empty()) o << "// " << fn.name << "\n";
+            o << "void " << fn_name(fn.start)
+              << "(ppc::Context& ctx) {\n    auto& r = ctx.gpr;\n    auto& f = ctx.fpr;\n    (void)r; (void)f;\n"
+              << body.str() << "}\n\n";
+        }
+    }
+
+    {
+        std::ofstream t(out / "table.cpp");
+        t << "// Generated by nsmbw-recomp. Do not redistribute.\n#include \"recomp.h\"\n\n"
+             "namespace ppc {\nconst FunctionEntry kFunctionTable[] = {\n";
+        for (auto& f : funcs) t << "    {0x" << std::hex << std::uppercase << f.start << std::dec << "u, " << fn_name(f.start) << "},\n";
+        t << "};\nconst uint32_t kFunctionCount = " << funcs.size() << ";\n}  // namespace ppc\n";
+    }
+
+    std::vector<std::pair<uint64_t, std::string>> sorted;
+    for (auto& [k, v] : missing) sorted.push_back({v, k});
+    std::sort(sorted.rbegin(), sorted.rend());
+    std::ofstream cov(out / "coverage.txt");
+    char line[256];
+    std::snprintf(line, sizeof line, "functions: %zu\ninstructions: %llu (plus %llu padding words)\ntranslated: %llu (%.2f%%)\n\nnot yet translated:\n",
+                  funcs.size(), (unsigned long long)total, (unsigned long long)padding, (unsigned long long)handled,
+                  total ? 100.0 * double(handled) / double(total) : 0.0);
+    cov << line;
+    std::printf("%s", line);
+    for (size_t i = 0; i < sorted.size(); ++i) {
+        std::snprintf(line, sizeof line, "  %-14s %llu\n", sorted[i].second.c_str(), (unsigned long long)sorted[i].first);
+        cov << line;
+        if (i < 15) std::printf("%s", line);
+    }
+    return 0;
+}

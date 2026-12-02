@@ -24,6 +24,14 @@ nsmbw-extract "path\to\your\game.wbfs" build\game
 
 Your own Dolphin install does the decrypting (`DolphinTool extract`), so this project never handles the Wii disc key, and every format Dolphin reads works (ISO, WBFS, RVZ, ...). Dolphin is found in the standard locations or any `dolphin*` folder in Downloads; pass `--dolphin <folder>` otherwise. Without Dolphin, a built-in ISO/WBFS reader can use a `keys.bin` dumped from your own console.
 
+## Recompiling
+
+```
+nsmbw-recomp build\game\sys\main.dol build\recomp [--symbols symbols.txt]
+```
+
+Writes C++ for every function it finds (entry point, `bl` targets and any addresses in the optional symbol file) plus `coverage.txt`, which lists the instructions not translated yet. Paired-single math (`ps_*`, `psq_*`) is the next big piece.
+
 ## Status
 
 Disc extractor works (verified on a real USA Rev 2 disc via DolphinTool). First milestone: boot to the title screen with keyboard input on Windows.
