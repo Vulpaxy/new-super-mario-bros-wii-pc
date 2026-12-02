@@ -443,6 +443,7 @@ void set_memory(uint8_t* mem1, uint8_t* mem2) {
 void start_gpu_thread() {
     if (g_gpu_queue.running) return;
     g_gpu_queue.running = true;
+    g_fifo.gpu.release_thread();  // the graphics chip's context moves to the new thread
     std::thread([] {
         std::vector<uint8_t> work;
         for (;;) {

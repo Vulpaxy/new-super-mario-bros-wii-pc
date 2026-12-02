@@ -7,11 +7,12 @@ option(NSMBW_TRACE "Record every recompiled function call (slower; for debugging
 if(NSMBW_GENERATED_DIR)
   file(GLOB NSMBW_GENERATED_SOURCES CONFIGURE_DEPENDS "${NSMBW_GENERATED_DIR}/*.cpp")
   add_executable(nsmbw boot/main.cpp cpu/dol_loader.cpp cpu/exceptions.cpp hw/mmio.cpp hw/ios.cpp fs/disc_files.cpp
-                       gx/fifo.cpp gx/gpu.cpp fs/rel.cpp video/window.cpp input/input.cpp hle/hle.cpp ${NSMBW_GENERATED_SOURCES})
+                       gx/fifo.cpp gx/gpu.cpp gx/gl_renderer.cpp fs/rel.cpp video/window.cpp input/input.cpp hle/hle.cpp ${NSMBW_GENERATED_SOURCES})
   target_include_directories(nsmbw PRIVATE cpu hw fs gx video input "${NSMBW_GENERATED_DIR}")
   if(WIN32)
     target_link_libraries(nsmbw PRIVATE winmm)  # timeBeginPeriod
   endif()
+  target_link_libraries(nsmbw PRIVATE ${CMAKE_DL_LIBS})  # OpenGL is loaded at run time
   if(NSMBW_TRACE)
     target_compile_definitions(nsmbw PRIVATE PPC_ENABLE_TRACE)
   endif()
@@ -31,6 +32,17 @@ if(NSMBW_GENERATED_DIR)
 endif()
 
 # Runtime tests that need no game: threads, interrupts, IOS.
-add_executable(nsmbw-runtime-test tests/runtime_test.cpp cpu/exceptions.cpp hw/mmio.cpp hw/ios.cpp fs/disc_files.cpp gx/fifo.cpp gx/gpu.cpp fs/rel.cpp video/window.cpp input/input.cpp)
+add_executable(nsmbw-runtime-test tests/runtime_test.cpp cpu/exceptions.cpp hw/mmio.cpp hw/ios.cpp fs/disc_files.cpp gx/fifo.cpp gx/gpu.cpp gx/gl_renderer.cpp fs/rel.cpp video/window.cpp input/input.cpp)
 target_include_directories(nsmbw-runtime-test PRIVATE cpu hw fs gx video input)
+target_link_libraries(nsmbw-runtime-test PRIVATE ${CMAKE_DL_LIBS})
 add_test(NAME runtime_test COMMAND nsmbw-runtime-test ${CMAKE_CURRENT_BINARY_DIR})
+# The same, drawing on the CPU (the default is OpenGL where there is one).
+add_test(NAME runtime_test_cpu COMMAND nsmbw-runtime-test ${CMAKE_CURRENT_BINARY_DIR})
+set_tests_properties(runtime_test_cpu PROPERTIES ENVIRONMENT "NSMBW_RENDERER=cpu")
+
+# The CPU renderer and the OpenGL one draw the same random scenes alike.
+add_executable(nsmbw-gx-diff-test tests/gx_diff_test.cpp gx/gpu.cpp gx/gl_renderer.cpp)
+target_include_directories(nsmbw-gx-diff-test PRIVATE gx)
+find_package(Threads REQUIRED)
+target_link_libraries(nsmbw-gx-diff-test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+add_test(NAME gx_diff_test COMMAND nsmbw-gx-diff-test)

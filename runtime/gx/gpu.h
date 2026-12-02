@@ -8,17 +8,21 @@
 // frame buffer (YUV, shown by the window) or textures, in the formats the game
 // expects, so everything that reads them back sees what the hardware would produce.
 //
-// Large draws are filled on several threads, by rows. Not done yet: mipmaps,
-// indirect textures and fog.
+// Drawing happens on the graphics chip through OpenGL when it can (gl_renderer),
+// otherwise here on the CPU, with large draws filled on several threads by rows.
+// Not done yet: mipmaps.
 #pragma once
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace gx {
+
+class GlRenderer;
 
 struct GpuStats {
     uint64_t triangles = 0, culled = 0, pixels = 0, xfb_copies = 0, texture_copies = 0, textures_decoded = 0;
@@ -50,7 +54,11 @@ public:
 
     const GpuStats& stats() const { return stats_; }
     std::string summary() const;
-    Rgba efb_pixel(int x, int y) const { return color_[size_t(y) * kEfbWidth + size_t(x)]; }
+    Rgba efb_pixel(int x, int y);
+    // Before the GPU work moves to another thread (the graphics chip's context
+    // follows it).
+    void release_thread();
+    std::string renderer() const;
 
     struct Vtx;  // a transformed vertex, in clip space
     struct Sv;   // a vertex on screen
@@ -58,6 +66,7 @@ public:
     struct Texture {
         int width = 0, height = 0;
         std::vector<Rgba> texels;
+        mutable std::shared_ptr<void> gpu;  // the graphics chip's copy, when drawing there
     };
 
 private:
@@ -78,6 +87,8 @@ private:
     void copy_to_texture(uint32_t trigger, int x0, int y0, int w, int h);
     void clear_efb(int x0, int y0, int w, int h);
     void choose_quality();
+    GlRenderer* gl();
+    void draw_gl(int prim);
 
     uint32_t bp_[256]{};
     uint32_t bp_mask_ = 0xFFFFFF;
@@ -104,6 +115,9 @@ private:
     uint32_t last_xfb_info_[3] = {};  // stride, width, height
     struct State;
     std::unique_ptr<State> st_;
+    std::unique_ptr<GlRenderer> gl_;  // drawing on the graphics chip (unless NSMBW_RENDERER=cpu)
+    bool gl_tried_ = false;
+    std::thread::id gl_thread_;
 };
 
 }  // namespace gx
