@@ -47,6 +47,7 @@ What the runtime provides so far:
 - **IOS stand-in.** The game's requests to the Wii's I/O processor are answered on the PC. Disc reads (`/dev/di`) are served from the extracted files, using the disc's own file table to find which file each offset came from. The console's internal storage is a `nand` folder next to the extracted game (or `--nand <folder>`); default system settings (`SYSCONF`, `setting.txt`) are created there on first run, and save data will go there too.
 - **Interrupts.** Recompiled code checks for pending interrupts at loop back-edges and when it re-enables interrupts, then runs the game's own handler. IPC replies, the 60 Hz video interrupt, DSP/ARAM interrupts and the decrementer are delivered.
 - **REL modules.** Most of the game's code lives in compressed modules under `files/rels`. `--rels` makes the recompiler decompress them, link them at fixed addresses at the top of MEM2 and translate them with `main.dol`; when the game links a module at run time, the runtime puts the same linked image at that address.
+- **A window.** The frame buffer the game copies its rendered image to is converted from YUV to RGB and shown each screen refresh. There is no renderer yet, so a copy fills the frame buffer with the colour the game clears to: the window shows the game's background colour changing, not its graphics. `--no-window` runs without a window.
 - **Threads.** Each game thread runs on its own host fiber. The SDK's `OSSaveContext`/`OSLoadContext` are found automatically by the recompiler and replaced.
 
 ## Status

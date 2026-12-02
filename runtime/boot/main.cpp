@@ -1,6 +1,6 @@
 // nsmbw: boots the recompiled game.
 //
-//   nsmbw <extracted game folder> [--nand <folder>] [--watchdog <seconds>]
+//   nsmbw <extracted game folder> [--nand <folder>] [--no-window] [--watchdog <seconds>]
 //
 // --nand: folder standing in for the console's internal storage (saves, settings).
 //
@@ -36,6 +36,7 @@
 #include "dol_loader.h"
 #include "ios.h"
 #include "mmio.h"
+#include "window.h"
 #include "ppc_context.h"
 
 namespace fs = std::filesystem;
@@ -238,15 +239,17 @@ void write_spr(Context& ctx, uint32_t spr, uint32_t value) {
 int main(int argc, char** argv) {
     std::vector<std::string> pos;
     int watchdog = 0;
+    bool no_window = false;
     std::string nand_arg;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--watchdog" && i + 1 < argc) watchdog = std::atoi(argv[++i]);
         else if (a == "--nand" && i + 1 < argc) nand_arg = argv[++i];
+        else if (a == "--no-window") no_window = true;
         else pos.push_back(a);
     }
     if (pos.size() != 1) {
-        std::fprintf(stderr, "usage: nsmbw <extracted game folder> [--nand <folder>] [--watchdog <seconds>]\n");
+        std::fprintf(stderr, "usage: nsmbw <extracted game folder> [--nand <folder>] [--no-window] [--watchdog <seconds>]\n");
         return 2;
     }
     fs::path game = pos[0];
@@ -273,6 +276,8 @@ int main(int argc, char** argv) {
     hw::set_memory(ctx.mem1, ctx.mem2);
     ppc::hle_init(game.string());
     g_ctx = &ctx;
+    if (!no_window && !video::open("New Super Mario Bros. Wii", 640, 456))
+        std::fprintf(stderr, "warning: no window on this platform; running without a picture\n");
     ppc::runtime_init(ctx);
     ctx.gpr[1] = 0x816FFFF0;  // provisional stack until the game sets its own
     std::fprintf(stderr, "booting %s at %08X (%u recompiled functions)\n", game.string().c_str(), entry,
@@ -298,5 +303,6 @@ int main(int argc, char** argv) {
     }
     ppc::call_indirect(ctx, entry);
     std::fprintf(stderr, "entry point returned\n");
+    video::close();
     return 0;
 }

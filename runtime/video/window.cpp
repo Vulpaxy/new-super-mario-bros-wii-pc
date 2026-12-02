@@ -1,0 +1,138 @@
+#include "window.h"
+
+#include <atomic>
+#include <vector>
+
+namespace video {
+namespace {
+
+std::vector<uint32_t> g_rgb;  // converted frame, 0x00RRGGBB
+int g_width = 0, g_height = 0;
+std::atomic<bool> g_closed{false};
+
+uint8_t clamp8(int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
+
+// ITU-R BT.601, the conversion the Wii's video encoder undoes.
+uint32_t yuv_to_rgb(int y, int cb, int cr) {
+    int c = y - 16, d = cb - 128, e = cr - 128;
+    return uint32_t(clamp8((298 * c + 409 * e + 128) >> 8)) << 16 |
+           uint32_t(clamp8((298 * c - 100 * d - 208 * e + 128) >> 8)) << 8 | clamp8((298 * c + 516 * d + 128) >> 8);
+}
+
+void convert(const uint8_t* xfb, int width, int height, int stride) {
+    g_rgb.assign(size_t(width) * size_t(height), 0);
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* row = xfb + size_t(y) * size_t(stride);
+        uint32_t* out = g_rgb.data() + size_t(y) * size_t(width);
+        for (int x = 0; x + 1 < width; x += 2, row += 4) {
+            out[x] = yuv_to_rgb(row[0], row[1], row[3]);
+            out[x + 1] = yuv_to_rgb(row[2], row[1], row[3]);
+        }
+    }
+    g_width = width, g_height = height;
+}
+
+}  // namespace
+
+const uint32_t* last_frame(int& width, int& height) {
+    width = g_width, height = g_height;
+    return g_rgb.empty() ? nullptr : g_rgb.data();
+}
+bool closed_by_user() { return g_closed; }
+
+}  // namespace video
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+namespace video {
+namespace {
+
+HWND g_hwnd = nullptr;
+
+LRESULT CALLBACK window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CLOSE:
+    case WM_DESTROY:
+        g_closed = true;
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) g_closed = true;
+        return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        if (!g_rgb.empty()) {
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+            bi.bmiHeader.biWidth = g_width;
+            bi.bmiHeader.biHeight = -g_height;  // top-down
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            RECT r;
+            GetClientRect(h, &r);
+            StretchDIBits(dc, 0, 0, r.right, r.bottom, 0, 0, g_width, g_height, g_rgb.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    default: return DefWindowProc(h, msg, wp, lp);
+    }
+}
+
+}  // namespace
+
+bool open(const char* title, int width, int height) {
+    WNDCLASSA wc{};
+    wc.lpfnWndProc = window_proc;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.lpszClassName = "nsmbw";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassA(&wc);
+    RECT r{0, 0, width, height};
+    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    g_hwnd = CreateWindowA("nsmbw", title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
+                           r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!g_hwnd) return false;
+    ShowWindow(g_hwnd, SW_SHOW);
+    return true;
+}
+
+void close() {
+    if (g_hwnd) DestroyWindow(g_hwnd), g_hwnd = nullptr;
+}
+
+void present(const uint8_t* xfb, int width, int height, int stride) {
+    if (width <= 0 || height <= 0) return;
+    convert(xfb, width, height, stride);  // also without a window (--no-window, tests)
+    if (!g_hwnd) return;
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    UpdateWindow(g_hwnd);
+}
+
+bool pump() {
+    MSG m;
+    while (PeekMessageA(&m, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&m);
+        DispatchMessageA(&m);
+    }
+    return !g_closed;
+}
+
+}  // namespace video
+
+#else  // no window support: the runtime still works headless
+
+namespace video {
+bool open(const char*, int, int) { return false; }
+void close() {}
+void present(const uint8_t* xfb, int width, int height, int stride) {
+    if (width > 0 && height > 0) convert(xfb, width, height, stride);
+}
+bool pump() { return true; }
+}  // namespace video
+
+#endif

@@ -16,6 +16,7 @@
 
 #include "fifo.h"
 #include "ios.h"
+#include "window.h"
 
 namespace hw {
 namespace {
@@ -52,6 +53,14 @@ gx::Fifo g_fifo;
 uint8_t* g_mem1 = nullptr;
 uint8_t* g_mem2 = nullptr;
 constexpr uint32_t kPeIrq = 0x0C00100A, kPeToken = 0x0C00100E;
+
+// The frame buffer the game last copied the rendered image to, and its shape.
+struct Xfb {
+    uint32_t address = 0, stride = 0;
+    uint32_t width = 0, height = 0;
+} g_xfb;
+uint32_t g_bp[256]{};  // last value written to each BP register
+uint64_t g_frames = 0;  // copies out to a frame buffer
 constexpr uint16_t kPeTokenEnable = 0x01, kPeFinishEnable = 0x02, kPeToken_ = 0x04, kPeFinish = 0x08;
 uint32_t g_hollywood_irq = 0;  // latched Hollywood interrupt flags other than IPC
 uint64_t g_next_vi_us = 0;
@@ -252,8 +261,44 @@ void gather_pipe_write(uint32_t v, int size) {
     }
 }
 
+uint8_t* mem_ptr(uint32_t addr, uint32_t len) {
+    uint32_t p = addr & 0x3FFFFFFF;
+    if (g_mem1 && p + uint64_t(len) <= (24u << 20)) return g_mem1 + p;
+    if (g_mem2 && p >= 0x10000000 && p - 0x10000000 + uint64_t(len) <= (64u << 20)) return g_mem2 + (p - 0x10000000);
+    return nullptr;
+}
+
+// Copying the rendered image out to a frame buffer (BP 0x52). There is no renderer
+// yet, so the destination is filled with the colour the copy clears to, which is the
+// game's background colour. The destination's shape is remembered for presentation.
+void efb_copy(uint32_t trigger) {
+    uint32_t wh = g_bp[0x4A], width = (wh & 0x3FF) + 1, height = ((wh >> 10) & 0x3FF) + 1;
+    uint32_t dest = (g_bp[0x4B] & 0xFFFFFF) << 5, stride = (g_bp[0x4D] & 0x3FF) << 5;
+    bool to_xfb = trigger & 0x4000, half = trigger & 0x1000;
+    if (half) height /= 2;
+    if (!to_xfb || !dest || !width || !height) return;
+    if (!stride) stride = width * 2;
+    // Clear colour: BP 0x4F = alpha, red; BP 0x50 = green, blue.
+    int r = int(g_bp[0x4F] & 0xFF), g = int((g_bp[0x50] >> 8) & 0xFF), b = int(g_bp[0x50] & 0xFF);
+    auto clamp8 = [](int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); };
+    uint8_t y = clamp8((66 * r + 129 * g + 25 * b + 128 >> 8) + 16);
+    uint8_t cb = clamp8((-38 * r - 74 * g + 112 * b + 128 >> 8) + 128);
+    uint8_t cr = clamp8((112 * r - 94 * g - 18 * b + 128 >> 8) + 128);
+    if (uint8_t* p = mem_ptr(dest, stride * height)) {
+        for (uint32_t row = 0; row < height; ++row)
+            for (uint32_t x = 0; x + 3 < width * 2; x += 4) {
+                uint8_t* q = p + row * stride + x;
+                q[0] = y, q[1] = cb, q[2] = y, q[3] = cr;
+            }
+    }
+    g_xfb = {dest, stride, width, height};
+    ++g_frames;
+}
+
 void on_bp(uint32_t cmd) {
     uint32_t reg = cmd >> 24, value = cmd & 0xFFFFFF;
+    g_bp[reg] = value;
+    if (reg == 0x52) efb_copy(value);
     uint16_t pe = read16_raw(kPeIrq);
     if (reg == 0x45) pe |= kPeFinish;                        // PE_DONE: drawing finished
     if (reg == 0x47 || reg == 0x48) write16_raw(kPeToken, uint16_t(value));  // PE_TOKEN(_INT)
@@ -362,7 +407,10 @@ void set_memory(uint8_t* mem1, uint8_t* mem2) {
 
 std::string summary() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return g_fifo.summary();
+    char b[128];
+    std::snprintf(b, sizeof b, "video: frame buffer %ux%u at %08X, %llu frames copied\n", g_xfb.width, g_xfb.height,
+                  g_xfb.address, (unsigned long long)g_frames);
+    return g_fifo.summary() + "\n" + b;
 }
 
 uint32_t pending_interrupts() {
@@ -375,6 +423,23 @@ void tick() {
     uint64_t now = micros();
     if (now >= g_next_vi_us) {
         g_next_vi_us = now + kFrameUs;
+        // Vertical retrace is when the video encoder reads the frame buffer, so this
+        // is when the window is updated. The address comes from the VI registers
+        // (VISetNextFrameBuffer), and the shape from the last copy to it.
+        uint32_t tfbl = get_word(0x0C00201C);
+        uint32_t addr = tfbl & 0x00FFFFFF;
+        if (tfbl & 0x10000000) addr <<= 5;
+        if (!addr) addr = g_xfb.address;
+        if (g_xfb.width && addr) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                std::fprintf(stderr, "[video] showing %ux%u from %08X (stride %u)\n", g_xfb.width, g_xfb.height, addr,
+                             g_xfb.stride);
+            }
+            if (const uint8_t* p = mem_ptr(addr, g_xfb.stride * g_xfb.height))
+                video::present(p, int(g_xfb.width), int(g_xfb.height), int(g_xfb.stride));
+        }
         // Vertical retrace: raise display interrupt 0 if the game enabled it.
         uint32_t w = get_word(0x0C002030);
         if (w & 0x10000000u) set_word(0x0C002030, w | 0x80000000u);
