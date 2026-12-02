@@ -15,6 +15,15 @@ A downloadable tool that turns **your own legally obtained copy** of New Super M
    - `fs/` file loading and saves
 4. **Launcher** (`launcher/`): choose your disc image, run the build, map controls, pick resolution.
 
+## Extracting your disc
+
+```
+cmake -S . -B build && cmake --build build --config Release
+nsmbw-extract "path\to\your\game.wbfs" build\game
+```
+
+Your own Dolphin install does the decrypting (`DolphinTool extract`), so this project never handles the Wii disc key, and every format Dolphin reads works (ISO, WBFS, RVZ, ...). Dolphin is found in the standard locations or any `dolphin*` folder in Downloads; pass `--dolphin <folder>` otherwise. Without Dolphin, a built-in ISO/WBFS reader can use a `keys.bin` dumped from your own console.
+
 ## Status
 
-Planning. First milestone: boot to the title screen with keyboard input on Windows.
+Disc extractor works (verified on a real USA Rev 2 disc via DolphinTool). First milestone: boot to the title screen with keyboard input on Windows.
