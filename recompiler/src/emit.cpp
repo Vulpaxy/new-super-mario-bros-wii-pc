@@ -43,8 +43,8 @@ std::string rec(const Fields& f, uint32_t reg) { return f.rc_bit() ? fmt(" ppc::
 
 // Code to transfer control to an address outside the current function and not return here.
 std::string tail_jump(uint32_t target, const EmitEnv& env) {
-    if (env.is_function && env.is_function(target)) return fmt("{ %s(ctx); return; }", fn_name(target).c_str());
-    return fmt("{ ppc::call_indirect(ctx, %s); return; }", hex(target).c_str());
+    if (env.is_function && env.is_function(target)) return fmt("{ PPC_TAILCALL(%s); }", fn_name(target).c_str());
+    return fmt("{ PPC_TAILCALL_INDIRECT(%s); }", hex(target).c_str());
 }
 
 std::string call(uint32_t target, uint32_t ret, const EmitEnv& env) {
@@ -199,7 +199,8 @@ EmitResult emit_op31(uint32_t addr, const Fields& f) {
     case 83: return ok("mfmsr", fmt("r[%u] = ctx.msr;", d));
     case 595: case 659: return ok("mfsr", fmt("r[%u] = 0u; /* segment registers unused */", d));
     case 210: case 242: return ok("mtsr", "/* segment registers unused */");
-    case 146: return ok("mtmsr", fmt("ctx.msr = r[%u];", d));
+    case 146:  // interrupts may have just been turned on
+        return ok("mtmsr", fmt("{ uint32_t old_msr = ctx.msr; ctx.msr = r[%u]; if (ctx.msr & ~old_msr & 0x8000u) ppc::poll(ctx); }", d));
     case 86: case 54: case 470: case 982: case 598: case 854: case 278: case 246:
         return ok("cache/sync", "/* cache or sync: no-op */");
     case 1014: return ok("dcbz", fmt("{ uint32_t ea = (%s + r[%u]) & ~31u; for (uint32_t i = 0; i < 32; i += 4) ppc::write32(ctx, ea + i, 0); }", base(a).c_str(), b));
@@ -358,8 +359,17 @@ EmitResult emit_ps(uint32_t addr, const Fields& f) {
 
 }  // namespace
 
+std::unordered_map<uint32_t, uint32_t> g_branch_override;
+
 bool branch_target(uint32_t addr, uint32_t raw, uint32_t& target) {
     uint32_t op = raw >> 26;
+    if (op == 18 || op == 16) {
+        auto it = g_branch_override.find(addr);
+        if (it != g_branch_override.end()) {
+            target = it->second;
+            return true;
+        }
+    }
     bool aa = raw & 2;
     if (op == 18) {
         int32_t li = int32_t(raw << 6) >> 6 & ~3;
@@ -417,7 +427,9 @@ EmitResult emit_instruction(uint32_t addr, uint32_t raw, const EmitEnv& env) {
         uint32_t t;
         branch_target(addr, raw, t);
         if (raw & 1) return ok("bl", call(t, addr + 4, env));
-        if (inside(t, env)) return ok("b", "goto " + label(t) + ";");
+        // "b ." is how the game halts itself on a fatal error; an empty C++ loop would be UB.
+        if (t == addr) return ok("b.", fmt("ppc::halt_forever(ctx, %s);", hex(addr).c_str()));
+        if (inside(t, env)) return ok("b", std::string(t <= addr ? "PPC_POLL(); " : "") + "goto " + label(t) + ";");
         return ok("b", tail_jump(t, env));
     }
     case 16: {  // bc
@@ -426,7 +438,7 @@ EmitResult emit_instruction(uint32_t addr, uint32_t raw, const EmitEnv& env) {
         std::string pre, cond = branch_condition(d, a, pre);
         std::string body;
         if (raw & 1) body = "{ " + call(t, addr + 4, env) + " }";
-        else if (inside(t, env)) body = "goto " + label(t) + ";";
+        else if (inside(t, env)) body = t <= addr ? "{ PPC_POLL(); goto " + label(t) + "; }" : "goto " + label(t) + ";";
         else body = tail_jump(t, env);
         return ok("bc", guarded(pre, cond, body));
     }
@@ -502,7 +514,7 @@ EmitResult emit_instruction(uint32_t addr, uint32_t raw, const EmitEnv& env) {
         static const char* names[] = {"psq_l", "psq_lu", "", "", "psq_st", "psq_stu"};
         return load_store(names[f.op() - 56], d, a, ea, upd, act);
     }
-    case 17: return unimpl(addr, raw, "sc");
+    case 17: return ok("sc", "/* sc: the Wii OS uses it only as a sync barrier */");
     case 3: return unimpl(addr, raw, "twi");
     default: break;
     }

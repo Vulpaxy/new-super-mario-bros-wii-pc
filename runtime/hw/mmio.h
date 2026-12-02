@@ -1,0 +1,28 @@
+#pragma once
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace hw {
+
+struct MmioStats {
+    uint64_t reads = 0, writes = 0;
+    uint32_t last_value = 0;
+};
+
+uint32_t read(uint32_t ea, int size);
+void write(uint32_t ea, uint32_t value, int size);
+std::vector<std::pair<uint32_t, MmioStats>> stats();
+
+// Guest memory, for devices that read it (GPU display lists).
+void set_memory(uint8_t* mem1, uint8_t* mem2);
+// One-line summaries for the watchdog report.
+std::string summary();
+
+// Interrupt causes (PI INTSR bits) that are raised and not masked by INTMR.
+uint32_t pending_interrupts();
+// Advance timed hardware events (the 60 Hz video interrupt). Called often.
+void tick();
+
+}  // namespace hw

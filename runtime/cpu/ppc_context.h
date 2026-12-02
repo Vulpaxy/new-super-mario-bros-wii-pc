@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace ppc {
 
@@ -19,18 +20,61 @@ struct Context {
     uint32_t gqr[8]{};
     uint8_t* mem1 = nullptr;  // 24 MB at 0x80000000 (cached) / 0xC0000000 (uncached)
     uint8_t* mem2 = nullptr;  // 64 MB at 0x90000000 / 0xD0000000
+    int32_t poll_budget = 0;  // loop back-edges left before the next interrupt check
 };
 
 constexpr uint32_t kMem1Size = 24u << 20;
 constexpr uint32_t kMem2Size = 64u << 20;
 
 // Hooks the runtime provides.
-void call_indirect(Context& ctx, uint32_t target);           // bctrl / blrl
 void unimplemented(Context& ctx, uint32_t addr, uint32_t raw);  // instruction the recompiler can't translate
 uint8_t* translate_slow(Context& ctx, uint32_t ea);          // MMIO and anything outside MEM1/MEM2
 uint32_t read_spr(Context& ctx, uint32_t spr);               // hardware SPRs (HID, WPAR, ...)
 void write_spr(Context& ctx, uint32_t spr, uint32_t value);
 uint32_t read_timebase(Context& ctx, int upper);
+
+// The game branched to itself ("b ."): it has stopped on purpose, usually after an error report.
+[[noreturn]] void halt_forever(Context& ctx, uint32_t addr);
+// High-level replacement for a game function listed in the HLE table. Returns true if handled.
+bool hle_dispatch(Context& ctx, uint32_t addr);
+void hle_init(const std::string& game_root);  // extracted game folder (for REL modules)
+
+// Interrupt check: generated code runs PPC_POLL() at loop back-edges and calls poll()
+// directly when mtmsr turns interrupts on.
+void poll(Context& ctx);
+#define PPC_POLL() do { if (--ctx.poll_budget < 0) ::ppc::poll(ctx); } while (0)
+// Runtime start-up (fibers, interrupt state). Call once before running guest code.
+void runtime_init(Context& ctx);
+uint32_t read_decrementer();
+std::string interrupt_summary();  // counts per exception / interrupt cause, for reports
+void write_decrementer(uint32_t value);
+// Replacements for the SDK's context switch (see exceptions.cpp).
+bool hle_os_save_context(Context& ctx);
+bool hle_os_load_context(Context& ctx);
+
+// Hardware registers (0xCC000000 / 0xCD000000 and their cached mirrors).
+uint32_t mmio_read(Context& ctx, uint32_t ea, int size);
+void mmio_write(Context& ctx, uint32_t ea, uint32_t value, int size);
+inline bool is_mmio(uint32_t ea) {
+    uint32_t top = ea >> 24;
+    return top == 0xCC || top == 0xCD || top == 0x0C || top == 0x0D;
+}
+
+// Tail calls: guaranteed with Clang so loops that cross function splits don't grow the stack.
+#if defined(__clang__)
+#define PPC_TAILCALL(fn) [[clang::musttail]] return fn(ctx)
+#define PPC_TAILCALL_INDIRECT(target) [[clang::musttail]] return ::ppc::lookup_function(ctx, target)(ctx)
+#else
+#define PPC_TAILCALL(fn) return fn(ctx)
+#define PPC_TAILCALL_INDIRECT(target) return ::ppc::call_indirect(ctx, target)
+#endif
+
+#ifdef PPC_ENABLE_TRACE
+void trace_enter(Context& ctx, uint32_t addr);
+#define PPC_TRACE(addr) ::ppc::trace_enter(ctx, addr)
+#else
+#define PPC_TRACE(addr) ((void)0)
+#endif
 
 using Function = void (*)(Context&);
 struct FunctionEntry {
@@ -40,6 +84,22 @@ struct FunctionEntry {
 // Sorted table emitted by the recompiler, used by call_indirect.
 extern const FunctionEntry kFunctionTable[];
 extern const uint32_t kFunctionCount;
+// Functions the runtime replaces (address, name), terminated by {0, nullptr}.
+struct HleEntry {
+    uint32_t address;
+    const char* name;
+};
+extern const HleEntry kHleTable[];
+// REL modules the recompiler linked at fixed addresses, terminated by a null name.
+struct RelModuleEntry {
+    uint32_t id, address, bss_address, bss_size, image_size;
+    const char* name;
+};
+extern const RelModuleEntry kRelModules[];
+extern const uint32_t kRelRegionStart;  // 0 if there are none
+// Runtime hook: the recompiled function at target (bctr/bctrl/blrl and unknown branches).
+Function lookup_function(Context& ctx, uint32_t target);
+inline void call_indirect(Context& ctx, uint32_t target) { lookup_function(ctx, target)(ctx); }
 
 inline uint8_t* host(Context& ctx, uint32_t ea) {
     uint32_t off = ea & 0x0FFFFFFF;
@@ -53,24 +113,34 @@ inline uint32_t bswap32(uint32_t v) {
 }
 inline uint16_t bswap16(uint16_t v) { return static_cast<uint16_t>((v >> 8) | (v << 8)); }
 
-inline uint8_t read8(Context& c, uint32_t ea) { return *host(c, ea); }
+inline uint8_t read8(Context& c, uint32_t ea) {
+    if (is_mmio(ea)) return uint8_t(mmio_read(c, ea, 1));
+    return *host(c, ea);
+}
 inline uint16_t read16(Context& c, uint32_t ea) {
+    if (is_mmio(ea)) return uint16_t(mmio_read(c, ea, 2));
     uint16_t v;
     std::memcpy(&v, host(c, ea), 2);
     return bswap16(v);
 }
 inline uint32_t read32(Context& c, uint32_t ea) {
+    if (is_mmio(ea)) return mmio_read(c, ea, 4);
     uint32_t v;
     std::memcpy(&v, host(c, ea), 4);
     return bswap32(v);
 }
 inline uint64_t read64(Context& c, uint32_t ea) { return (uint64_t(read32(c, ea)) << 32) | read32(c, ea + 4); }
-inline void write8(Context& c, uint32_t ea, uint8_t v) { *host(c, ea) = v; }
+inline void write8(Context& c, uint32_t ea, uint8_t v) {
+    if (is_mmio(ea)) return mmio_write(c, ea, v, 1);
+    *host(c, ea) = v;
+}
 inline void write16(Context& c, uint32_t ea, uint16_t v) {
+    if (is_mmio(ea)) return mmio_write(c, ea, v, 2);
     v = bswap16(v);
     std::memcpy(host(c, ea), &v, 2);
 }
 inline void write32(Context& c, uint32_t ea, uint32_t v) {
+    if (is_mmio(ea)) return mmio_write(c, ea, v, 4);
     v = bswap32(v);
     std::memcpy(host(c, ea), &v, 4);
 }

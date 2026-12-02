@@ -1,5 +1,5 @@
-add_executable(nsmbw-recomp src/main.cpp src/dol.cpp src/emit.cpp)
-target_include_directories(nsmbw-recomp PRIVATE src)
+add_executable(nsmbw-recomp src/main.cpp src/dol.cpp src/emit.cpp ${CMAKE_SOURCE_DIR}/runtime/fs/rel.cpp)
+target_include_directories(nsmbw-recomp PRIVATE src ${CMAKE_SOURCE_DIR}/runtime/fs)
 if(MSVC)
   target_compile_options(nsmbw-recomp PRIVATE /W4)
 else()

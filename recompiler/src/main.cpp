@@ -19,6 +19,7 @@
 
 #include "dol.h"
 #include "emit.h"
+#include "rel.h"
 
 namespace fs = std::filesystem;
 using namespace recomp;
@@ -45,11 +46,111 @@ void load_symbols(const std::string& path, std::map<uint32_t, std::string>& out)
     }
 }
 
+// Words in data sections that point into code: candidate jump-table targets.
+std::set<uint32_t> code_pointers_in_data(const Dol& dol) {
+    std::set<uint32_t> out;
+    for (const auto& s : dol.sections) {
+        if (s.is_text) continue;
+        for (size_t off = 0; off + 4 <= s.data.size(); off += 4) {
+            uint32_t v = (uint32_t(s.data[off]) << 24) | (uint32_t(s.data[off + 1]) << 16) |
+                         (uint32_t(s.data[off + 2]) << 8) | s.data[off + 3];
+            if (!(v & 3) && dol.text_section_for(v)) out.insert(v);
+        }
+    }
+    return out;
+}
+
+std::string hexaddr(uint32_t a) {
+    char b[16];
+    std::snprintf(b, sizeof b, "0x%08Xu", a);
+    return b;
+}
+
+// REL modules are linked at the top of MEM2, in the 12 MB IOS keeps for itself on a
+// real Wii (0x93400000-0x94000000), so the game's own memory budget is untouched.
+constexpr uint32_t kRelRegionEnd = 0x94000000;
+
+// Conservative: true if the instruction may write GPR r.
+bool writes_gpr(uint32_t raw, uint32_t r) {
+    uint32_t op = raw >> 26, rt = (raw >> 21) & 31, ra = (raw >> 16) & 31;
+    switch (op) {
+    case 7: case 8: case 12: case 13: case 14: case 15: case 32: case 34: case 40: case 42: return rt == r;
+    case 33: case 35: case 41: case 43: return rt == r || ra == r;           // load with update
+    case 37: case 39: case 45: case 49: case 51: case 53: case 55: return ra == r;  // store with update
+    case 46: return r >= rt;                                                 // lmw
+    case 20: case 21: case 23: case 24: case 25: case 26: case 27: case 28: case 29: return ra == r;
+    case 31: return rt == r || ra == r;
+    default: return false;
+    }
+}
+
 std::vector<Function> discover(const Dol& dol, const std::map<uint32_t, std::string>& symbols) {
     std::set<uint32_t> starts;
     starts.insert(dol.entry);
     for (auto& [a, n] : symbols)
         if (dol.text_section_for(a)) starts.insert(a);
+    // Code addresses stored in data (callbacks, vtables, jump tables) can be reached
+    // through bctr/bctrl, so each one starts a function. Splitting a function this way
+    // is always safe: control that runs past a split continues with a tail call.
+    for (uint32_t p : code_pointers_in_data(dol)) starts.insert(p);
+    // Code addresses built in registers (lis rX,hi ; addi/ori rY,rX,lo), e.g. callbacks
+    // passed to the printf core, also start functions.
+    for (const auto& s : dol.sections) {
+        if (!s.is_text) continue;
+        for (uint32_t off = 0; off + 4 <= s.data.size(); off += 4) {
+            uint32_t addr = s.address + off, raw;
+            dol.text_word(addr, raw);
+            if ((raw >> 26) != 15 || ((raw >> 16) & 31) != 0) continue;  // lis rX, hi
+            uint32_t rx = (raw >> 21) & 31, hi = raw << 16;
+            // Follow rX forward while it still holds the high half (compilers often
+            // schedule the two halves far apart).
+            for (uint32_t k = 1; k <= 64; ++k) {
+                uint32_t nraw;
+                if (!dol.text_word(addr + 4 * k, nraw)) break;
+                uint32_t op = nraw >> 26, ra = (nraw >> 16) & 31, rt = (nraw >> 21) & 31;
+                if (op == 14 && ra == rx && rt != rx) {  // addi rY,rX,lo (rX keeps its value)
+                    uint32_t value = hi + uint32_t(int32_t(int16_t(nraw & 0xFFFF)));
+                    if (!(value & 3) && dol.text_section_for(value)) starts.insert(value);
+                    continue;
+                }
+                if ((op == 14 && ra == rx) || (op == 24 && rt == rx)) {  // addi rX,rX,lo / ori rY,rX,lo
+                    uint32_t value = op == 14 ? hi + uint32_t(int32_t(int16_t(nraw & 0xFFFF))) : hi | (nraw & 0xFFFF);
+                    if (!(value & 3) && dol.text_section_for(value)) starts.insert(value);
+                    if (op == 14 || ra == rx) break;
+                    continue;
+                }
+                if (writes_gpr(nraw, rx)) break;
+                // Control flow: stop at unconditional transfers, and at calls if rX is volatile.
+                if (op == 18 && !(nraw & 1)) break;
+                if (op == 19 && (((nraw >> 1) & 0x3FF) == 16 || ((nraw >> 1) & 0x3FF) == 528) && ((nraw >> 21) & 0x14) == 0x14) break;
+                if ((nraw & 1) && (op == 18 || op == 16 || op == 19) && (rx == 0 || (rx >= 3 && rx <= 12))) break;
+            }
+        }
+    }
+    // Code right after an unconditional blr / b / bctr that nothing in the program
+    // branches to is the start of another function (reached through a pointer).
+    {
+        std::set<uint32_t> targets;
+        for (const auto& s : dol.sections) {
+            if (!s.is_text) continue;
+            for (uint32_t off = 0; off + 4 <= s.data.size(); off += 4) {
+                uint32_t addr = s.address + off, raw, t;
+                dol.text_word(addr, raw);
+                if (((raw >> 26) == 18 || (raw >> 26) == 16) && branch_target(addr, raw, t)) targets.insert(t);
+            }
+        }
+        for (const auto& s : dol.sections) {
+            if (!s.is_text) continue;
+            for (uint32_t off = 0; off + 8 <= s.data.size(); off += 4) {
+                uint32_t addr = s.address + off, raw, next;
+                dol.text_word(addr, raw);
+                dol.text_word(addr + 4, next);
+                uint32_t op = raw >> 26;
+                bool ends = raw == 0x4E800020 || raw == 0x4E800420 || (op == 18 && !(raw & 1));
+                if (ends && next != 0 && !targets.count(addr + 4)) starts.insert(addr + 4);
+            }
+        }
+    }
     for (const auto& s : dol.sections) {
         if (!s.is_text) continue;
         starts.insert(s.address);
@@ -95,20 +196,6 @@ std::vector<Function> discover(const Dol& dol, const std::map<uint32_t, std::str
     return out;
 }
 
-// Words in data sections that point into code: candidate jump-table targets.
-std::set<uint32_t> code_pointers_in_data(const Dol& dol) {
-    std::set<uint32_t> out;
-    for (const auto& s : dol.sections) {
-        if (s.is_text) continue;
-        for (size_t off = 0; off + 4 <= s.data.size(); off += 4) {
-            uint32_t v = (uint32_t(s.data[off]) << 24) | (uint32_t(s.data[off + 1]) << 16) |
-                         (uint32_t(s.data[off + 2]) << 8) | s.data[off + 3];
-            if (!(v & 3) && dol.text_section_for(v)) out.insert(v);
-        }
-    }
-    return out;
-}
-
 std::string fn_name(uint32_t a) {
     char b[16];
     std::snprintf(b, sizeof b, "f_%08X", a);
@@ -117,18 +204,54 @@ std::string fn_name(uint32_t a) {
 
 }  // namespace
 
+// The runtime replaces the SDK's thread context switch. Its two functions are found by
+// what they do with an OSContext (pointer in r3), so no per-game addresses are needed:
+//   OSSaveContext: stmw r13,0x34(r3) and no rfi.
+//   OSLoadContext: lhz rX,0x1A2(r3) (context state) and rfi.
+template <typename Funcs>
+void find_sdk_functions(const Dol& dol, const Funcs& funcs, std::map<uint32_t, std::string>& hle) {
+    std::map<std::string, std::vector<uint32_t>> found;
+    for (const auto& fn : funcs) {
+        bool stmw13 = false, state_load = false, rfi = false;
+        for (uint32_t a = fn.start; a < fn.end; a += 4) {
+            uint32_t raw = 0;
+            dol.text_word(a, raw);
+            uint32_t op = raw >> 26, rs = (raw >> 21) & 31, ra = (raw >> 16) & 31, d = raw & 0xFFFF;
+            if (op == 47 && rs == 13 && ra == 3 && d == 0x34) stmw13 = true;
+            if (op == 40 && ra == 3 && d == 0x1A2) state_load = true;
+            if (raw == 0x4C000064) rfi = true;
+        }
+        if (stmw13 && !rfi) found["OSSaveContext"].push_back(fn.start);
+        if (state_load && rfi) found["OSLoadContext"].push_back(fn.start);
+    }
+    for (const char* name : {"OSSaveContext", "OSLoadContext"}) {
+        bool listed = false;
+        for (auto& [a, n] : hle) listed |= n == name;
+        auto& at = found[name];
+        if (listed) continue;
+        if (at.size() == 1) {
+            hle[at[0]] = name;
+            std::printf("found %s at %08X\n", name, at[0]);
+        } else {
+            std::printf("could not pin down %s (%zu candidates); list it in the --hle file\n", name, at.size());
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> pos;
-    std::string symbols_path;
+    std::string symbols_path, hle_path, rels_path;
     size_t chunk = 2000;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--symbols" && i + 1 < argc) symbols_path = argv[++i];
+        else if (a == "--hle" && i + 1 < argc) hle_path = argv[++i];
+        else if (a == "--rels" && i + 1 < argc) rels_path = argv[++i];
         else if (a == "--chunk" && i + 1 < argc) chunk = std::max<size_t>(1, std::stoul(argv[++i]));
         else pos.push_back(a);
     }
     if (pos.size() != 2) {
-        std::fprintf(stderr, "usage: nsmbw-recomp <main.dol> <output dir> [--symbols <file>] [--chunk <n>]\n");
+        std::fprintf(stderr, "usage: nsmbw-recomp <main.dol> <output dir> [--symbols <file>] [--hle <file>] [--rels <folder>] [--chunk <n>]\n");
         return 2;
     }
     Dol dol;
@@ -139,11 +262,49 @@ int main(int argc, char** argv) {
     }
     std::map<uint32_t, std::string> symbols;
     if (!symbols_path.empty()) load_symbols(symbols_path, symbols);
+    // Functions with a high-level (host) replacement in the runtime. Same file format.
+    std::map<uint32_t, std::string> hle;
+    if (!hle_path.empty()) load_symbols(hle_path, hle);
+    for (auto& [a, n] : hle) symbols.emplace(a, n);
+
+    // REL modules (files/rels): linked at fixed addresses below the IPC buffer in MEM2
+    // and translated together with main.dol.
+    std::vector<rel::Module> modules;
+    uint32_t rel_region = 0;
+    if (!rels_path.empty()) {
+        modules = rel::load_folder(rels_path, err);
+        if (err.empty() && !modules.empty()) rel_region = rel::link_all(modules, kRelRegionEnd, err);
+        if (!err.empty()) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+        for (const auto& m : modules)
+            for (auto [site, target] : m.branch_targets) g_branch_override[site] = target;
+        for (const auto& m : modules) {
+            for (const auto& sec : rel::sections(m)) {
+                if (sec.address < m.address || sec.address - m.address + uint64_t(sec.size) > m.image.size()) continue;  // bss
+                Section s;
+                s.address = sec.address;
+                s.is_text = sec.exec;
+                s.data.assign(m.image.begin() + (sec.address - m.address), m.image.begin() + (sec.address - m.address + sec.size));
+                dol.sections.push_back(std::move(s));
+            }
+            const char* kinds[] = {"prolog", "epilog", "unresolved"};
+            for (int k = 0; k < 3; ++k) {
+                uint32_t a = uint32_t(m.image[0x34 + 4 * k]) << 24 | uint32_t(m.image[0x35 + 4 * k]) << 16 |
+                             uint32_t(m.image[0x36 + 4 * k]) << 8 | m.image[0x37 + 4 * k];
+                if (a) symbols.emplace(a, m.name + "_" + kinds[k]);
+            }
+            std::printf("module %s (id %u): %08X, %zu bytes, bss %08X +%X\n", m.name.c_str(), m.id, m.address,
+                        m.image.size(), m.bss_address, m.bss_size);
+        }
+    }
 
     auto funcs = discover(dol, symbols);
     std::set<uint32_t> func_starts;
     for (auto& f : funcs) func_starts.insert(f.start);
     auto data_ptrs = code_pointers_in_data(dol);
+    find_sdk_functions(dol, funcs, hle);
 
     fs::path out = pos[1];
     std::error_code ec;
@@ -214,7 +375,7 @@ int main(int argc, char** argv) {
             bool ends_flow = last_raw == 0x4E800020 || last_raw == 0x4E800420 || (lop == 18 && !(last_raw & 1)) ||
                              (lop == 16 && ((last_raw >> 21) & 0x14) == 0x14 && !(last_raw & 1));
             if (!ends_flow) {
-                if (func_starts.count(fn.end)) body << "    " << fn_name(fn.end) << "(ctx); return;\n";
+                if (func_starts.count(fn.end)) body << "    PPC_TAILCALL(" << fn_name(fn.end) << ");\n";
                 else body << "    return;\n";
             }
             if (uses_dispatch) {
@@ -225,12 +386,13 @@ int main(int argc, char** argv) {
                     std::snprintf(cs, sizeof cs, "    case 0x%08Xu: goto L_%08X;\n", t, t);
                     body << cs;
                 }
-                body << "    default: ppc::call_indirect(ctx, ctx.ctr); return;\n    }\n";
+                body << "    default: PPC_TAILCALL_INDIRECT(ctx.ctr);\n    }\n";
             }
 
             if (!fn.name.empty()) o << "// " << fn.name << "\n";
             o << "void " << fn_name(fn.start)
-              << "(ppc::Context& ctx) {\n    auto& r = ctx.gpr;\n    auto& f = ctx.fpr;\n    (void)r; (void)f;\n"
+              << "(ppc::Context& ctx) {\n    auto& r = ctx.gpr;\n    auto& f = ctx.fpr;\n    (void)r; (void)f;\n    PPC_TRACE(" << hexaddr(fn.start) << ");\n"
+              << (hle.count(fn.start) ? "    if (ppc::hle_dispatch(ctx, " + hexaddr(fn.start) + ")) return;\n" : std::string())
               << body.str() << "}\n\n";
         }
     }
@@ -240,7 +402,17 @@ int main(int argc, char** argv) {
         t << "// Generated by nsmbw-recomp. Do not redistribute.\n#include \"recomp.h\"\n\n"
              "namespace ppc {\nconst FunctionEntry kFunctionTable[] = {\n";
         for (auto& f : funcs) t << "    {0x" << std::hex << std::uppercase << f.start << std::dec << "u, " << fn_name(f.start) << "},\n";
-        t << "};\nconst uint32_t kFunctionCount = " << funcs.size() << ";\n}  // namespace ppc\n";
+        t << "};\nconst uint32_t kFunctionCount = " << funcs.size() << ";\n";
+        t << "const HleEntry kHleTable[] = {\n";
+        for (auto& [a, n] : hle) t << "    {" << hexaddr(a) << ", \"" << n << "\"},\n";
+        t << "    {0, nullptr}\n};\n";
+        // REL modules: where each was linked, so the runtime places it there too.
+        t << "const RelModuleEntry kRelModules[] = {\n";
+        for (auto& m : modules)
+            t << "    {" << m.id << "u, " << hexaddr(m.address) << ", " << hexaddr(m.bss_address) << ", " << m.bss_size << "u, "
+              << m.image.size() << "u, \"" << m.name << "\"},\n";
+        t << "    {0, 0, 0, 0, 0, nullptr}\n};\nconst uint32_t kRelRegionStart = " << hexaddr(rel_region) << ";\n";
+        t << "}  // namespace ppc\n";
     }
 
     std::vector<std::pair<uint64_t, std::string>> sorted;

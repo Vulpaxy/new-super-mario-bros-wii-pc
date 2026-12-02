@@ -2,15 +2,26 @@
 #   cmake -S . -B build -DNSMBW_GENERATED_DIR=<nsmbw-recomp output folder>
 # The generated code comes from the user's own game and is never committed.
 set(NSMBW_GENERATED_DIR "" CACHE PATH "Folder written by nsmbw-recomp")
+option(NSMBW_TRACE "Record every recompiled function call (slower; for debugging)" OFF)
 
 if(NSMBW_GENERATED_DIR)
   file(GLOB NSMBW_GENERATED_SOURCES CONFIGURE_DEPENDS "${NSMBW_GENERATED_DIR}/*.cpp")
-  add_executable(nsmbw boot/main.cpp cpu/dol_loader.cpp ${NSMBW_GENERATED_SOURCES})
-  target_include_directories(nsmbw PRIVATE cpu "${NSMBW_GENERATED_DIR}")
+  add_executable(nsmbw boot/main.cpp cpu/dol_loader.cpp cpu/exceptions.cpp hw/mmio.cpp hw/ios.cpp fs/disc_files.cpp
+                       gx/fifo.cpp fs/rel.cpp hle/hle.cpp ${NSMBW_GENERATED_SOURCES})
+  target_include_directories(nsmbw PRIVATE cpu hw fs gx "${NSMBW_GENERATED_DIR}")
+  if(NSMBW_TRACE)
+    target_compile_definitions(nsmbw PRIVATE PPC_ENABLE_TRACE)
+  endif()
   if(MSVC)
     # Generated files are huge: allow many sections, keep optimisation light for build time.
     target_compile_options(nsmbw PRIVATE /bigobj /O1 /w)
+    target_link_options(nsmbw PRIVATE /STACK:16777216)  # deep guest call chains run on the main thread too
   else()
     target_compile_options(nsmbw PRIVATE -O1 -w)
   endif()
 endif()
+
+# Runtime tests that need no game: threads, interrupts, IOS.
+add_executable(nsmbw-runtime-test tests/runtime_test.cpp cpu/exceptions.cpp hw/mmio.cpp hw/ios.cpp fs/disc_files.cpp gx/fifo.cpp fs/rel.cpp)
+target_include_directories(nsmbw-runtime-test PRIVATE cpu hw fs gx)
+add_test(NAME runtime_test COMMAND nsmbw-runtime-test ${CMAKE_CURRENT_BINARY_DIR})
