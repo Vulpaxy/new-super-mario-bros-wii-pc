@@ -32,6 +32,16 @@ nsmbw-recomp build\game\sys\main.dol build\recomp [--symbols symbols.txt]
 
 Writes C++ for every function it finds (entry point, `bl` targets and any addresses in the optional symbol file) plus `coverage.txt`, which lists the instructions not translated yet. Paired-single math (`ps_*`, `psq_*`) is the next big piece.
 
+## Building and booting
+
+```
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNSMBW_GENERATED_DIR=<nsmbw-recomp output>
+cmake --build build --target nsmbw
+build\runtime\nsmbw.exe <extracted game folder>
+```
+
+`nsmbw` loads `main.dol` into emulated memory, sets up the values the Wii's boot code leaves in low memory, and runs the recompiled entry point. For now it logs where execution stops (an unknown indirect call, an untranslated instruction, or hardware it doesn't emulate yet) so the runtime can be filled in piece by piece.
+
 ## Status
 
 Disc extractor works (verified on a real USA Rev 2 disc via DolphinTool). First milestone: boot to the title screen with keyboard input on Windows.
