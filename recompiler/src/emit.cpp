@@ -360,6 +360,12 @@ EmitResult emit_ps(uint32_t addr, const Fields& f) {
 }  // namespace
 
 std::unordered_map<uint32_t, uint32_t> g_branch_override;
+std::set<uint32_t> g_idle_points;
+
+// What runs before a backward branch: an interrupt check, or a wait in idle loops.
+static std::string back_edge(uint32_t addr, uint32_t target) {
+    return g_idle_points.count(addr) || g_idle_points.count(target) ? "PPC_IDLE(); " : "PPC_POLL(); ";
+}
 
 bool branch_target(uint32_t addr, uint32_t raw, uint32_t& target) {
     uint32_t op = raw >> 26;
@@ -429,7 +435,7 @@ EmitResult emit_instruction(uint32_t addr, uint32_t raw, const EmitEnv& env) {
         if (raw & 1) return ok("bl", call(t, addr + 4, env));
         // "b ." is how the game halts itself on a fatal error; an empty C++ loop would be UB.
         if (t == addr) return ok("b.", fmt("ppc::halt_forever(ctx, %s);", hex(addr).c_str()));
-        if (inside(t, env)) return ok("b", std::string(t <= addr ? "PPC_POLL(); " : "") + "goto " + label(t) + ";");
+        if (inside(t, env)) return ok("b", std::string(t <= addr ? back_edge(addr, t) : "") + "goto " + label(t) + ";");
         return ok("b", tail_jump(t, env));
     }
     case 16: {  // bc
@@ -438,7 +444,7 @@ EmitResult emit_instruction(uint32_t addr, uint32_t raw, const EmitEnv& env) {
         std::string pre, cond = branch_condition(d, a, pre);
         std::string body;
         if (raw & 1) body = "{ " + call(t, addr + 4, env) + " }";
-        else if (inside(t, env)) body = t <= addr ? "{ PPC_POLL(); goto " + label(t) + "; }" : "goto " + label(t) + ";";
+        else if (inside(t, env)) body = t <= addr ? "{ " + back_edge(addr, t) + "goto " + label(t) + "; }" : "goto " + label(t) + ";";
         else body = tail_jump(t, env);
         return ok("bc", guarded(pre, cond, body));
     }

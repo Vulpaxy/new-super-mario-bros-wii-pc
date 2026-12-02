@@ -43,6 +43,10 @@ void hle_init(const std::string& game_root);  // extracted game folder (for REL 
 // directly when mtmsr turns interrupts on.
 void poll(Context& ctx);
 #define PPC_POLL() do { if (--ctx.poll_budget < 0) ::ppc::poll(ctx); } while (0)
+// In the game's idle loop (nothing to run until an interrupt): wait for one instead
+// of spinning a core, then check.
+void idle(Context& ctx);
+#define PPC_IDLE() ::ppc::idle(ctx)
 // Runtime start-up (fibers, interrupt state). Call once before running guest code.
 void runtime_init(Context& ctx);
 uint32_t read_decrementer();

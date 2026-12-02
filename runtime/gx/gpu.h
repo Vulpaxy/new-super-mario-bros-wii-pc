@@ -22,6 +22,8 @@ namespace gx {
 
 struct GpuStats {
     uint64_t triangles = 0, culled = 0, pixels = 0, xfb_copies = 0, texture_copies = 0, textures_decoded = 0;
+    uint64_t draws = 0, clipped = 0, offscreen = 0, z_rejected = 0, alpha_rejected = 0;
+    uint64_t indirect_draws = 0, fog_draws = 0, unknown_textures = 0;  // features not drawn yet
 };
 
 struct Rgba {
@@ -68,13 +70,14 @@ private:
     bool to_screen(const Vtx& v, Sv& out) const;
     void raster(const Sv& a, const Sv& b, const Sv& c, bool may_cull);
     void flush();  // fill the triangles collected so far
-    void fill(const void* tri, int row0, int row1, uint64_t& pixels);
+    void fill(const void* tri, int row0, int row1, uint64_t* counts);  // written, failed depth, failed alpha
     void prepare();  // per-draw state decoded from registers
-    bool shade(const DrawState& s, int x, int y, float z, const float* attr);  // true if the pixel was written
-    const Texture* texture(int map);
+    int shade(const DrawState& s, int x, int y, float z, const float* attr);  // 0 written, 1 failed depth, 2 failed alpha
+    std::shared_ptr<const Texture> texture(int map);
     void efb_copy(uint32_t trigger);
     void copy_to_texture(uint32_t trigger, int x0, int y0, int w, int h);
     void clear_efb(int x0, int y0, int w, int h);
+    void choose_quality();
 
     uint32_t bp_[256]{};
     uint32_t bp_mask_ = 0xFFFFFF;
@@ -85,8 +88,20 @@ private:
     std::vector<uint8_t> tmem_;
     std::vector<Rgba> color_;
     std::vector<uint32_t> depth_;
-    std::unordered_map<uint64_t, Texture> textures_;
+    struct TexEntry {
+        std::shared_ptr<const Texture> tex;
+        uint64_t gen = 0, hash = 0;  // checked against tex_gen_; hash of the source bytes
+    };
+    std::unordered_map<uint64_t, TexEntry> textures_;
+    uint64_t tex_gen_ = 1;  // bumped when texture memory may have changed
     GpuStats stats_;
+    bool half_ = false;  // low quality: every other pixel each way
+    uint64_t fill_us_ = 0;
+    double fill_avg_ms_ = 0;
+    int frames_since_switch_ = 0;
+    bool skip_ = false;  // this frame isn't drawn (30 fps)
+    std::vector<uint8_t> last_xfb_;  // the last picture copied out, shown again on skipped frames
+    uint32_t last_xfb_info_[3] = {};  // stride, width, height
     struct State;
     std::unique_ptr<State> st_;
 };

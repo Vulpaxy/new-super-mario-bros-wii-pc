@@ -1,8 +1,10 @@
 // nsmbw: boots the recompiled game.
 //
-//   nsmbw <extracted game folder> [--nand <folder>] [--no-window] [--watchdog <seconds>]
+//   nsmbw <extracted game folder> [--nand <folder>] [--controls <file>] [--no-window] [--watchdog <seconds>]
 //
 // --nand: folder standing in for the console's internal storage (saves, settings).
+// --controls: which keys and gamepad buttons do what (default: controls.ini next to
+// the game folder, written with the defaults if it does not exist).
 //
 // --watchdog N: after N seconds, print the most recently entered functions, the
 // most-called functions and the most-polled hardware registers, then exit.
@@ -13,6 +15,7 @@
 // (unknown indirect call, untranslated instruction, hardware access) so the
 // runtime can be filled in step by step.
 #include <algorithm>
+#include <fstream>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -30,11 +33,13 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <timeapi.h>
 #endif
 
 #include "disc_files.h"
 #include "dol_loader.h"
 #include "ios.h"
+#include "input.h"
 #include "mmio.h"
 #include "window.h"
 #include "ppc_context.h"
@@ -222,7 +227,9 @@ void write_spr(Context& ctx, uint32_t spr, uint32_t value) {
     if (spr == kSprDec) return write_decrementer(value);
     if (spr == kSprDmaL && (value & 2)) {
         // Locked-cache DMA (LCLoadBlocks / LCStoreBlocks): runs instantly.
-        uint32_t u = g_sprs[kSprDmaU], mem = u & ~0x1Fu, lc = value & ~0x1Fu;
+        // DMAU holds a physical address (0x0xxxxxxx MEM1, 0x1xxxxxxx MEM2): reach it
+        // through the cached mapping.
+        uint32_t u = g_sprs[kSprDmaU], mem = (u & ~0x1Fu) | 0x80000000u, lc = value & ~0x1Fu;
         uint32_t blocks = ((u & 0x1F) << 2) | ((value >> 2) & 3);
         if (!blocks) blocks = 128;
         for (uint32_t i = 0; i < blocks * 32; ++i) {
@@ -240,16 +247,17 @@ int main(int argc, char** argv) {
     std::vector<std::string> pos;
     int watchdog = 0;
     bool no_window = false;
-    std::string nand_arg;
+    std::string nand_arg, controls_arg;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--watchdog" && i + 1 < argc) watchdog = std::atoi(argv[++i]);
         else if (a == "--nand" && i + 1 < argc) nand_arg = argv[++i];
+        else if (a == "--controls" && i + 1 < argc) controls_arg = argv[++i];
         else if (a == "--no-window") no_window = true;
         else pos.push_back(a);
     }
     if (pos.size() != 1) {
-        std::fprintf(stderr, "usage: nsmbw <extracted game folder> [--nand <folder>] [--no-window] [--watchdog <seconds>]\n");
+        std::fprintf(stderr, "usage: nsmbw <extracted game folder> [--nand <folder>] [--controls <file>] [--no-window] [--watchdog <seconds>]\n");
         return 2;
     }
     fs::path game = pos[0];
@@ -258,6 +266,17 @@ int main(int argc, char** argv) {
     if (fs::absolute(game).lexically_normal().filename().empty())  // path ended in a slash
         nand = fs::absolute(game).lexically_normal().parent_path().parent_path() / "nand";
     if (!fs::exists(game / "sys" / "main.dol") && fs::exists(game / "DATA" / "sys" / "main.dol")) game /= "DATA";
+    // Controls: keyboard and gamepad in place of a Wii Remote.
+    {
+        fs::path controls = controls_arg.empty() ? nand.parent_path() / "controls.ini" : fs::path(controls_arg);
+        if (!fs::exists(controls)) {
+            std::ofstream(controls) << input::to_text();
+            std::fprintf(stderr, "[input] wrote default controls to %s\n", controls.string().c_str());
+        }
+        std::string problems = input::load(controls.string());
+        if (!problems.empty()) std::fprintf(stderr, "[input] %s: %s", controls.string().c_str(), problems.c_str());
+        if (const char* auto_press = std::getenv("NSMBW_AUTOPRESS")) input::set_autopress(auto_press);
+    }
 
     std::vector<uint8_t> mem1(ppc::kMem1Size), mem2(ppc::kMem2Size);
     ppc::Context ctx;
@@ -284,6 +303,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "booting %s at %08X (%u recompiled functions)\n", game.string().c_str(), entry,
                  ppc::kFunctionCount);
 #ifdef _WIN32
+    timeBeginPeriod(1);  // 1 ms sleeps, so the idle loop wakes on time for each frame
     // A host crash inside recompiled code: print the trace and registers instead of vanishing.
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* info) -> LONG {
         char why[96];

@@ -18,6 +18,7 @@
 // resumed it simply returns from there, with its registers as they were. The SDK's
 // callers ignore what the scheduler returns, so this matches the real "return 1 from
 // OSSaveContext" path.
+#include <algorithm>
 #include <chrono>
 #include <csetjmp>
 #include <cstdio>
@@ -276,6 +277,20 @@ void poll(Context& c) {
             break;
         }
     }
+}
+
+void idle(Context& c) {
+    const bool due = (c.msr & kMsrEE) &&
+                     (hw::pending_interrupts() || (g_dec_armed && int64_t(timebase() - g_dec_deadline) >= 0));
+    if ((c.msr & kMsrEE) && !due) {
+        uint64_t wait_us = 1000;
+        if (g_dec_armed) {
+            const int64_t ticks = int64_t(g_dec_deadline - timebase());
+            wait_us = std::min<uint64_t>(wait_us, uint64_t(std::max<int64_t>(0, ticks)) * 1000000 / 60750000);
+        }
+        if (wait_us) hw::wait_for_event(wait_us);
+    }
+    poll(c);
 }
 
 // --- HLE: OSSaveContext / OSLoadContext ----------------------------------------------

@@ -66,7 +66,18 @@ struct GpuQueue {
     std::vector<uint8_t> bytes;
     bool busy = false, running = false;
 };
-GpuQueue& g_gpu_queue = *new GpuQueue;  // never destroyed: its thread waits on it until exit
+GpuQueue& g_gpu_queue = *new GpuQueue;
+// Wakes the game's idle loop when another thread raises an interrupt.
+std::mutex& g_event_mutex = *new std::mutex;
+std::condition_variable& g_event = *new std::condition_variable;
+bool g_event_flag = false;
+void signal_event() {
+    {
+        std::lock_guard<std::mutex> lock(g_event_mutex);
+        g_event_flag = true;
+    }
+    g_event.notify_one();
+}  // never destroyed: its thread waits on it until exit
 uint8_t* g_mem1 = nullptr;
 uint8_t* g_mem2 = nullptr;
 constexpr uint32_t kPeIrq = 0x0C00100A, kPeToken = 0x0C00100E;
@@ -308,6 +319,7 @@ void on_bp(uint32_t cmd) {
     if (reg == 0x47 || reg == 0x48) write16_raw(kPeToken, uint16_t(value));  // PE_TOKEN(_INT)
     if (reg == 0x48) pe |= kPeToken_;
     write16_raw(kPeIrq, pe);
+    signal_event();
 }
 
 void special_write(uint32_t a, int size, uint32_t v) {
@@ -413,6 +425,10 @@ void set_memory(uint8_t* mem1, uint8_t* mem2) {
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
         g_xfb = {addr, stride, width, height};
         ++g_frames;
+        static const bool diag = std::getenv("NSMBW_GX_DIAG") != nullptr;
+        if (diag && g_frames % 30 == 0)
+            std::fprintf(stderr, "[gx %.1fs] frame %llu: %s\n", micros() / 1e6, (unsigned long long)g_frames,
+                         g_fifo.gpu.summary().c_str());
         if (g_frame_log && g_frames <= 600) {
             const uint64_t now = micros(), busy = g_gpu_busy_us.load();
             std::fprintf(stderr, "[frame] %llu: +%.1f ms, %llu VI, %.1f ms after VI, GPU busy %.1f ms, last draw-done %.1f ms ago\n",
@@ -447,6 +463,18 @@ void start_gpu_thread() {
             }
         }
     }).detach();
+}
+
+void wait_for_event(uint64_t max_us) {
+    uint64_t now = micros(), until = now + max_us;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        if (g_next_vi_us && g_next_vi_us < until) until = g_next_vi_us;
+    }
+    if (until <= now) return;
+    std::unique_lock<std::mutex> lock(g_event_mutex);
+    g_event.wait_for(lock, std::chrono::microseconds(until - now), [] { return g_event_flag; });
+    g_event_flag = false;
 }
 
 void gpu_sync() {

@@ -48,9 +48,26 @@ What the runtime provides so far:
 - **Interrupts.** Recompiled code checks for pending interrupts at loop back-edges and when it re-enables interrupts, then runs the game's own handler. IPC replies, the 60 Hz video interrupt, DSP/ARAM interrupts and the decrementer are delivered.
 - **REL modules.** Most of the game's code lives in compressed modules under `files/rels`. `--rels` makes the recompiler decompress them, link them at fixed addresses at the top of MEM2 and translate them with `main.dol`; when the game links a module at run time, the runtime puts the same linked image at that address.
 - **A window.** The frame buffer the game copies its rendered image to is converted from YUV to RGB and shown each screen refresh. `--no-window` runs without a window.
-- **A software renderer** (`runtime/gx/gpu.cpp`). Draw commands are transformed (matrices, projection, lighting, texture-coordinate generation), clipped and rasterised into a 640x528 frame buffer with depth. Pixels go through the game's texture lookups (all GX texture formats, palettes), colour combiner (TEV), alpha test, depth test and blending. Copies out of it write the YUV frame buffer the window shows, or textures in the game's own formats. Not done yet: mipmaps, indirect textures, fog, and speed (it runs on one CPU thread).
+- **A software renderer** (`runtime/gx/gpu.cpp`). Draw commands are transformed (matrices, projection, lighting, texture-coordinate generation), clipped and rasterised into a 640x528 frame buffer with depth. Pixels go through the game's texture lookups (all GX texture formats, palettes), colour combiner (TEV), alpha test, depth test and blending. Copies out of it write the YUV frame buffer the window shows, or textures in the game's own formats. It runs on its own thread beside the game and fills pixels on all cores. Indirect textures and fog are drawn. Not done yet: mipmaps.
   - `NSMBW_DUMP_FRAMES=<folder>` saves every 120th frame as a BMP there (the pictures stay on your PC).
   - `NSMBW_CULL=flip` or `off` changes which triangle faces are hidden, in case shapes are missing.
+  - Picture quality drops automatically while drawing can't keep up (every other pixel in each direction: about four times less work, a blockier picture) and comes back when it can. `NSMBW_QUALITY=high` or `low` fixes it either way.
+  - The picture is drawn 30 times a second (every other frame, each shown twice) while the game itself runs at full speed. `NSMBW_FPS=60` draws every frame.
+- **Controls.** Keyboard and gamepads (XInput) stand in for a Wii Remote held sideways. The game's KPAD/WPAD calls are replaced so it sees one remote on channel 0. The mapping is read from `controls.ini` next to the game folder (written with the defaults on first run; `--controls <file>` for another). Defaults:
+
+  | Action | Keyboard | Gamepad |
+  |---|---|---|
+  | Move | Arrow keys | D-pad, left stick |
+  | Jump (2) | Space, Z | A |
+  | Run / fire (1) | X, Shift | X, B |
+  | Shake (spin) | Ctrl, S | Y, RT |
+  | A (menus, "press A") | Enter | RB |
+  | B | C | LB |
+  | Pause (+) | P | Start |
+  | − | M | Back |
+  | Home | H | |
+  - The window is 640x480; `NSMBW_WINDOW=2`, `3` or `fullscreen` makes it bigger. F11 or Alt+Enter switches to full screen.
+- **Launcher** (`nsmbw-launcher.exe`, built next to `nsmbw.exe`). Finds the extracted game folder near it (or Browse...), maps each action by clicking it and pressing a key or controller button, and offers frame rate (30/60), drawing resolution (auto/full/half) and window size. Play saves the controls to `controls.ini` and starts the game; the other choices are kept in `launcher.ini`.
 - **Threads.** Each game thread runs on its own host fiber. The SDK's `OSSaveContext`/`OSLoadContext` are found automatically by the recompiler and replaced.
 
 ## Status

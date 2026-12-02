@@ -265,6 +265,9 @@ int main(int argc, char** argv) {
     // Functions with a high-level (host) replacement in the runtime. Same file format.
     std::map<uint32_t, std::string> hle;
     if (!hle_path.empty()) load_symbols(hle_path, hle);
+    for (auto it = hle.begin(); it != hle.end();)  // idle loops are places inside functions, not functions
+        if (it->second == "IdleLoop") g_idle_points.insert(it->first), it = hle.erase(it);
+        else ++it;
     for (auto& [a, n] : hle) symbols.emplace(a, n);
 
     // REL modules (files/rels): linked at fixed addresses below the IPC buffer in MEM2

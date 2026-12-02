@@ -9,3 +9,14 @@
 801B1F20 OSLink
 801B1F30 OSLinkFixed
 801B2190 OSUnlink
+801ED3A0 KPADRead
+801ED3B0 KPADReadEx
+801E0F40 WPADProbe
+801E1060 WPADSetConnectCallback
+801E12C0 WPADGetInfoAsync
+801E1DD0 WPADIsSpeakerEnabled
+801E1E20 WPADControlSpeaker
+# The game's is-sound-playing check: always "no" until audio voices are processed.
+80196600 SoundIsPlaying
+# The OS scheduler's idle loop (inside 801B4EA0): wait for an interrupt instead of spinning.
+801B4FF0 IdleLoop

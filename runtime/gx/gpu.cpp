@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <mutex>
@@ -103,6 +104,20 @@ uint64_t fnv(uint64_t h, const void* data, size_t n) {
     return h;
 }
 
+// Fast content hash of texture bytes, 8 at a time.
+uint64_t hash_words(const uint8_t* p, size_t n) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0xFF51AFD7ED558CCDull;
+        h ^= h >> 29;
+    }
+    for (; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
 int cull_flip() {
     static const int v = [] {
         const char* e = std::getenv("NSMBW_CULL");
@@ -142,9 +157,25 @@ struct Stage {
     int chan;  // 0, 1, or -1 for zero
     int texcoord;
     const Gpu::Texture* tex;  // nullptr: no texture (reads as white)
+    std::shared_ptr<const Gpu::Texture> hold;  // keeps it alive until filled
     float ssize, tsize;
     int wrap_s, wrap_t;
     bool linear;
+    int bump;  // rasterised colour is the alpha bump: 0 no, 1 yes, 2 normalised
+    // Indirect texturing for this stage (BP 0x10 + stage).
+    bool ind_on;
+    int ind_bt, ind_fmt, ind_bias, ind_bs, ind_mid, ind_sw, ind_tw;
+    bool ind_addprev;
+};
+
+// An indirect texture lookup (up to four per draw), sampled before the stages.
+struct IndLookup {
+    const Gpu::Texture* tex = nullptr;
+    std::shared_ptr<const Gpu::Texture> hold;
+    int coord = 0, shift_s = 0, shift_t = 0;
+    float ssize = 1, tsize = 1;
+    int wrap_s = 0, wrap_t = 0;
+    bool linear = false;
 };
 
 // Everything a draw's pixels depend on, decoded from the registers when the draw
@@ -161,6 +192,15 @@ struct Gpu::DrawState {
     uint32_t blend = 0, alpha_func = 0, dst_alpha = 0;
     bool efb_alpha = false;
     bool trivial_alpha = true;
+    int nind = 0;
+    bool any_ind = false;
+    IndLookup ind[4];
+    int ind_mtx[3][6] = {};  // a c e / b d f, signed 0.10
+    int ind_shift[3] = {};   // 17 - scale
+    int fog_sel = 0;
+    bool fog_ortho = false;
+    float fog_a = 0, fog_c = 0;
+    int fog_bmag = 0, fog_bshift = 0, fog_col[3] = {};
 };
 
 // A triangle ready to fill: three screen vertices, edge ownership, bounds, and how
@@ -228,6 +268,29 @@ private:
     bool quit_ = false;
     const std::function<void(int)>* job_ = nullptr;
 };
+
+// Picture quality. In low quality only every other pixel in each direction is
+// drawn, and copies out of the EFB fill in the rest (a quarter of the work, a
+// blockier picture). NSMBW_QUALITY=high|low fixes it; by default (auto) it drops
+// to low while drawing can't keep up with 60 frames a second.
+int quality_setting() {  // 0 auto, 1 high, 2 low
+    static const int v = [] {
+        const char* e = std::getenv("NSMBW_QUALITY");
+        if (!e) return 0;
+        return std::strcmp(e, "high") == 0 ? 1 : std::strcmp(e, "low") == 0 ? 2 : 0;
+    }();
+    return v;
+}
+
+// Frames drawn per second: 30 (the default) draws every other frame and shows each
+// one twice; the game itself still runs 60 times a second. NSMBW_FPS=60 draws all.
+bool every_other_frame() {
+    static const bool v = [] {
+        const char* e = std::getenv("NSMBW_FPS");
+        return !(e && std::atoi(e) >= 60);
+    }();
+    return v;
+}
 
 int render_threads() {
     if (const char* e = std::getenv("NSMBW_RENDER_THREADS")) return std::max(1, std::atoi(e));
@@ -510,6 +573,7 @@ void Gpu::draw(uint8_t op, const uint8_t* data, uint32_t count) {
     const int vat = op & 7, prim = (op >> 3) & 7;
     const uint32_t vsize = vertex_size(vat);
     State& s = *st_;
+    if (skip_) return;  // a frame that isn't drawn
     prepare();
     s.verts.resize(count);
     for (uint32_t i = 0; i < count; ++i) decode_vertex(data + size_t(i) * vsize, vat, s.verts[i]);
@@ -578,7 +642,10 @@ void Gpu::triangle(const Vtx& a, const Vtx& b, const Vtx& c) {
         }
         cur ^= 1;
         n = m;
-        if (n < 3) return;
+        if (n < 3) {
+            ++stats_.clipped;
+            return;
+        }
     }
     Sv sv[12];
     for (int i = 0; i < n; ++i)
@@ -657,7 +724,10 @@ void Gpu::raster(const Sv& a, const Sv& b0, const Sv& c0, bool may_cull) {
     t.x0 = int(std::max<int64_t>(s.sx0, (minx - 8 + 15) >> 4)), t.x1 = int(std::min<int64_t>(s.sx1, (maxx - 8) >> 4));
     t.y0 = int(std::max<int64_t>(s.sy0, (miny - 8 + 15) >> 4)), t.y1 = int(std::min<int64_t>(s.sy1, (maxy - 8) >> 4));
     ++stats_.triangles;
-    if (t.x0 > t.x1 || t.y0 > t.y1) return;
+    if (t.x0 > t.x1 || t.y0 > t.y1) {
+        ++stats_.offscreen;
+        return;
+    }
     auto owns = [](const Sv& p, const Sv& q) {
         int64_t dx = q.x - p.x, dy = q.y - p.y;
         return dy > 0 || (dy == 0 && dx < 0);
@@ -680,21 +750,21 @@ void Gpu::raster(const Sv& a, const Sv& b0, const Sv& c0, bool may_cull) {
 // Fills the triangles collected so far, from any number of draws, in order: on the
 // calling thread when they are small, otherwise spread over the worker threads by
 // rows. Called before anything that reads or depends on the EFB or on finished
-// drawing (copies, draw-done, tokens) and before textures are dropped.
+// drawing (copies, draw-done, tokens).
 void Gpu::flush() {
     State& s = *st_;
     if (s.tris.empty()) {
         s.batch.clear(), s.cur = nullptr;
         return;
     }
+    const auto started = std::chrono::steady_clock::now();
     uint64_t area = 0;
     for (const Tri& t : s.tris) area += uint64_t(t.x1 - t.x0 + 1) * uint64_t(t.y1 - t.y0 + 1);
     if (!s.pool) s.pool.reset(new Pool(render_threads()));
     const int n = s.pool->size();
+    uint64_t counts[3] = {};  // written, failed depth, failed alpha
     if (n <= 1 || area < 4096) {
-        uint64_t px = 0;
-        for (const Tri& t : s.tris) fill(&t, 0, kEfbHeight - 1, px);
-        stats_.pixels += px;
+        for (const Tri& t : s.tris) fill(&t, 0, kEfbHeight - 1, counts);
     } else {
         // Bands of rows are handed out one at a time, so fast and slow cores (or a
         // busy one) each take as many as they can; within a band triangles keep
@@ -702,26 +772,28 @@ void Gpu::flush() {
         constexpr int kBand = 16;
         const int bands = (kEfbHeight + kBand - 1) / kBand;
         std::atomic<int> next{0};
-        std::atomic<uint64_t> total{0};
+        std::atomic<uint64_t> total[3] = {{0}, {0}, {0}};
         const std::function<void(int)> job = [&](int) {
-            uint64_t px = 0;
+            uint64_t local[3] = {};
             for (int b; (b = next++) < bands;) {
                 const int y0 = b * kBand, y1 = y0 + kBand - 1;
                 for (const Tri& t : s.tris)
-                    if (t.y1 >= y0 && t.y0 <= y1) fill(&t, y0, y1, px);
+                    if (t.y1 >= y0 && t.y0 <= y1) fill(&t, y0, y1, local);
             }
-            total += px;
+            for (int i = 0; i < 3; ++i) total[i] += local[i];
         };
         s.pool->run(job);
-        stats_.pixels += total.load();
+        for (int i = 0; i < 3; ++i) counts[i] = total[i].load();
     }
+    stats_.pixels += counts[0], stats_.z_rejected += counts[1], stats_.alpha_rejected += counts[2];
+    fill_us_ += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
     s.tris.clear();
     s.batch.clear(), s.cur = nullptr;
 }
 
 // Fills the rows of one triangle between `row0` and `row1`: for each row, the exact
 // span of covered pixels, then values stepped along it.
-void Gpu::fill(const void* tri, int row0, int row1, uint64_t& pixels) {
+void Gpu::fill(const void* tri, int row0, int row1, uint64_t* counts) {
     const Tri& t = *static_cast<const Tri*>(tri);
     const Sv &p0 = t.p[0], &p1 = t.p[1], &p2 = t.p[2];
     const DrawState& ds = *t.ds;
@@ -731,7 +803,9 @@ void Gpu::fill(const void* tri, int row0, int row1, uint64_t& pixels) {
     };
     const int64_t step[3] = {-(p2.y - p1.y) * 16, -(p0.y - p2.y) * 16, -(p1.y - p0.y) * 16};
     float val[kAttrs + 2], attr[kAttrs];
+    const bool half = half_;
     for (int y = std::max(t.y0, row0); y <= std::min(t.y1, row1); ++y) {
+        if (half && (y & 1)) continue;
         const int64_t py = int64_t(y) * 16 + 8, px = int64_t(t.x0) * 16 + 8;
         int64_t w[3] = {edge(p1, p2, px, py), edge(p2, p0, px, py), edge(p0, p1, px, py)};
         int64_t kmin = 0, kmax = t.x1 - t.x0;
@@ -745,6 +819,7 @@ void Gpu::fill(const void* tri, int row0, int row1, uint64_t& pixels) {
                 kmax = std::min(kmax, floor_div(v, -st));
             }
         }
+        if (half && ((t.x0 + kmin) & 1)) ++kmin;
         if (kmin > kmax) continue;
         const double b0 = double(w[0] + step[0] * kmin) * t.inv_area, b1 = double(w[1] + step[1] * kmin) * t.inv_area;
         const float base[2] = {p2.z, p2.iw};
@@ -756,11 +831,12 @@ void Gpu::fill(const void* tri, int row0, int row1, uint64_t& pixels) {
         auto span = [&](auto n) {
             constexpr int N = decltype(n)::value;
             alignas(16) float v[N], dx[N];
-            for (int j = 0; j < N; ++j) v[j] = j < nv ? val[j] : 0.0f, dx[j] = j < nv ? t.dx[j] : 0.0f;
-            for (int64_t k = kmin; k <= kmax; ++k) {
+            const int64_t kstep = half ? 2 : 1;
+            for (int j = 0; j < N; ++j) v[j] = j < nv ? val[j] : 0.0f, dx[j] = j < nv ? t.dx[j] * float(kstep) : 0.0f;
+            for (int64_t k = kmin; k <= kmax; k += kstep) {
                 const float rw = v[1] != 0 ? 1.0f / v[1] : 0.0f;
                 for (int j = 0; j < N - 2; ++j) attr[j] = v[2 + j] * rw;
-                if (shade(ds, t.x0 + int(k), y, v[0], attr)) ++pixels;
+                ++counts[shade(ds, t.x0 + int(k), y, v[0], attr)];
                 for (int j = 0; j < N; ++j) v[j] += dx[j];
             }
         };
@@ -774,14 +850,22 @@ void Gpu::fill(const void* tri, int row0, int row1, uint64_t& pixels) {
 
 void Gpu::prepare() {
     State& st = *st_;
-    if (textures_.size() > 4096 || st.tris.size() > 50000 || st.batch.size() > 4096) {
-        flush();
-        if (textures_.size() > 4096) textures_.clear();  // nothing holds a texture now
-    }
+    if (st.tris.size() > 50000 || st.batch.size() > 4096) flush();
+    if (textures_.size() > 4096) textures_.clear();  // waiting draws hold their own textures
     DrawState& s = st.batch.emplace_back();
     st.cur = &s;
     const uint32_t gen = bp_[0x00];
     s.nstages = int(bits(gen, 10, 4)) + 1;
+    s.nind = int(bits(gen, 16, 3));
+    if (s.nind > 4) s.nind = 4;
+    ++stats_.draws;
+    if (bits(gen, 16, 3)) ++stats_.indirect_draws;  // indirect texture stages: not drawn yet
+    {
+        bool ind = false;
+        for (int i = 0; i < s.nstages; ++i) ind |= (bp_[0x10 + i] & 0x1FFFFF) != 0;
+        if (ind) ++stats_.indirect_draws;
+    }
+    if (bits(bp_[0xF1], 21, 3)) ++stats_.fog_draws;  // fog: not applied yet
     s.ntex = int(xr(0x3F) & 15);
     if (s.ntex > 8) s.ntex = 8;
     s.nattr = 8 + 3 * s.ntex;
@@ -853,6 +937,15 @@ void Gpu::prepare() {
         g.texcoord = int(bits(tref, 3, 3));
         const uint32_t chan = bits(tref, 7, 3);
         g.chan = chan == 0 ? 0 : chan == 1 ? 1 : -1;
+        g.bump = chan == 5 ? 1 : chan == 6 ? 2 : 0;
+        {
+            const uint32_t ti = bp_[0x10 + i];
+            g.ind_on = (ti & 0x1FFFFF) != 0 && s.nind > 0;
+            g.ind_bt = int(bits(ti, 0, 2)), g.ind_fmt = int(bits(ti, 2, 2)), g.ind_bias = int(bits(ti, 4, 3));
+            g.ind_bs = int(bits(ti, 7, 2)), g.ind_mid = int(bits(ti, 9, 4)), g.ind_sw = int(bits(ti, 13, 3));
+            g.ind_tw = int(bits(ti, 16, 3)), g.ind_addprev = bits(ti, 20, 1);
+            s.any_ind |= g.ind_on;
+        }
         g.cbias_v = g.cbias == 1 ? 128 : g.cbias == 2 ? -128 : 0;
         g.abias_v = g.abias == 1 ? 128 : g.abias == 2 ? -128 : 0;
         const int krow = kRowKonst + i;
@@ -873,23 +966,60 @@ void Gpu::prepare() {
             g.ain[j] = row * 4 + 3;
         }
         g.tex_swapped = !(g.tex_swap[0] == 0 && g.tex_swap[1] == 1 && g.tex_swap[2] == 2 && g.tex_swap[3] == 3);
-        g.tex = nullptr;
+        g.tex = nullptr, g.hold.reset();
         if (bits(tref, 6, 1)) {
-            g.tex = texture(map);
+            g.hold = texture(map);
+            g.tex = g.hold.get();
             if (g.tex && !g.tex->width) g.tex = nullptr;
             const uint32_t mode0 = bp_[0x80 + (map < 4 ? map : 0x20 + map - 4)];
             g.wrap_s = int(bits(mode0, 0, 2)), g.wrap_t = int(bits(mode0, 2, 2));
             g.linear = bits(mode0, 4, 1);
             g.ssize = float(bits(bp_[0x30 + 2 * g.texcoord], 0, 16) + 1);
             g.tsize = float(bits(bp_[0x31 + 2 * g.texcoord], 0, 16) + 1);
+        } else {
+            g.ssize = float(bits(bp_[0x30 + 2 * g.texcoord], 0, 16) + 1);
+            g.tsize = float(bits(bp_[0x31 + 2 * g.texcoord], 0, 16) + 1);
         }
+    }
+    // Indirect texture lookups and matrices.
+    for (int n = 0; n < s.nind; ++n) {
+        IndLookup& l = s.ind[n];
+        const int map = int(bits(bp_[0x27], 6 * n, 3));
+        l.coord = int(bits(bp_[0x27], 6 * n + 3, 3));
+        const uint32_t ss = bp_[0x25 + n / 2] >> ((n & 1) ? 8 : 0);
+        l.shift_s = int(bits(ss, 0, 4)), l.shift_t = int(bits(ss, 4, 4));
+        l.hold = texture(map);
+        l.tex = l.hold.get();
+        if (l.tex && !l.tex->width) l.tex = nullptr;
+        const uint32_t mode0 = bp_[0x80 + (map < 4 ? map : 0x20 + map - 4)];
+        l.wrap_s = int(bits(mode0, 0, 2)), l.wrap_t = int(bits(mode0, 2, 2)), l.linear = bits(mode0, 4, 1);
+        l.ssize = float(bits(bp_[0x30 + 2 * l.coord], 0, 16) + 1);
+        l.tsize = float(bits(bp_[0x31 + 2 * l.coord], 0, 16) + 1);
+    }
+    for (int m = 0; m < 3; ++m) {
+        const uint32_t a = bp_[0x06 + 3 * m], b = bp_[0x07 + 3 * m], c = bp_[0x08 + 3 * m];
+        s.ind_mtx[m][0] = sext11(bits(a, 0, 11)), s.ind_mtx[m][1] = sext11(bits(b, 0, 11)), s.ind_mtx[m][2] = sext11(bits(c, 0, 11));
+        s.ind_mtx[m][3] = sext11(bits(a, 11, 11)), s.ind_mtx[m][4] = sext11(bits(b, 11, 11)), s.ind_mtx[m][5] = sext11(bits(c, 11, 11));
+        s.ind_shift[m] = 17 - int(bits(a, 22, 2) | bits(b, 22, 2) << 2 | bits(c, 22, 2) << 4);
+    }
+    // Fog.
+    {
+        auto fog_float = [](uint32_t v) {  // 11-bit mantissa, 8-bit exponent, sign
+            return as_float(bits(v, 19, 1) << 31 | bits(v, 11, 8) << 23 | bits(v, 0, 11) << 12);
+        };
+        const uint32_t f3 = bp_[0xF1];
+        s.fog_sel = int(bits(f3, 21, 3));
+        s.fog_ortho = bits(f3, 20, 1);
+        s.fog_a = fog_float(bp_[0xEE]), s.fog_c = fog_float(f3);
+        s.fog_bmag = int(bp_[0xEF] & 0xFFFFFF), s.fog_bshift = int(bits(bp_[0xF0], 0, 5));
+        s.fog_col[0] = int(bits(bp_[0xF2], 16, 8)), s.fog_col[1] = int(bits(bp_[0xF2], 8, 8)), s.fog_col[2] = int(bits(bp_[0xF2], 0, 8));
     }
 }
 
 // ---------------------------------------------------------------------------
 // Textures.
 
-const Gpu::Texture* Gpu::texture(int map) {
+std::shared_ptr<const Gpu::Texture> Gpu::texture(int map) {
     const int o = map < 4 ? map : 0x20 + map - 4;
     const uint32_t img0 = bp_[0x88 + o], img3 = bp_[0x94 + o], tlut = bp_[0x98 + o];
     const int w = int(bits(img0, 0, 10)) + 1, h = int(bits(img0, 10, 10)) + 1;
@@ -901,17 +1031,27 @@ const Gpu::Texture* Gpu::texture(int map) {
     const uint32_t desc[4] = {addr, img0, paletted ? tlut : 0, 0};
     key = fnv(key, desc, sizeof desc);
     if (paletted) key = fnv(key, &tmem_[std::min<size_t>(tl_off, tmem_.size() - 2 * pal_entries)], 2 * pal_entries);
-    auto found = textures_.find(key);
-    if (found != textures_.end()) return &found->second;
-
-    Texture& t = textures_[key];
+    const Block bl = block_of(fmt);
+    const int bx_n = (w + bl.w - 1) / bl.w, by_n = (h + bl.h - 1) / bl.h;
+    const size_t bytes = size_t(bx_n) * size_t(by_n) * size_t(bl.bytes);
+    const uint8_t* src = memory ? memory(addr, uint32_t(bytes)) : nullptr;
+    // The game invalidates texture memory often (every frame); a texture whose
+    // bytes have not changed since it was decoded is used again.
+    TexEntry& e = textures_[key];
+    if (e.tex && e.gen == tex_gen_) return e.tex;
+    const uint64_t content = src ? hash_words(src, bytes) : 0;
+    if (e.tex && e.hash == content) {
+        e.gen = tex_gen_;
+        return e.tex;
+    }
+    // Draws still waiting to be filled keep the old version alive.
+    auto fresh = std::make_shared<Texture>();
+    e.tex = fresh, e.gen = tex_gen_, e.hash = content;
+    Texture& t = *fresh;
     ++stats_.textures_decoded;
     t.width = w, t.height = h;
     t.texels.assign(size_t(w) * h, Rgba{255, 0, 255, 255});
-    const Block bl = block_of(fmt);
-    const int bx_n = (w + bl.w - 1) / bl.w, by_n = (h + bl.h - 1) / bl.h;
-    const uint8_t* src = memory ? memory(addr, uint32_t(bx_n * by_n * bl.bytes)) : nullptr;
-    if (!src) return &t;
+    if (!src) return e.tex;
     auto pal = [&](uint32_t i) -> Rgba {
         size_t at = (size_t(tl_off) + 2 * size_t(i)) & (tmem_.size() - 2);
         uint32_t v = be16(&tmem_[at]);
@@ -982,10 +1122,11 @@ const Gpu::Texture* Gpu::texture(int map) {
                 }
                 break;
             default:
+                ++stats_.unknown_textures;
                 break;  // unknown format: magenta
             }
         }
-    return &t;
+    return e.tex;
 }
 
 namespace {
@@ -1015,33 +1156,123 @@ inline int fixed8(float v) {
     return (float(i) > f) ? i - 1 : i;
 }
 inline int div255(int x) { return (x + 128 + ((x + 128) >> 8)) >> 8; }
+
+// A texel at (U, V) in 1/256 texel, nearest or bilinear.
+inline void sample(const Gpu::Texture& t, int U, int V, int ws, int wt, bool linear, int* out) {
+    if (!linear) {
+        const int iu = wrap(U >> 8, t.width, ws), iv = wrap(V >> 8, t.height, wt);
+        const Rgba c = t.texels[size_t(iv) * t.width + iu];
+        out[0] = c.r, out[1] = c.g, out[2] = c.b, out[3] = c.a;
+        return;
+    }
+    U -= 128, V -= 128;
+    const int iu = U >> 8, iv = V >> 8, wu = U & 255, wv = V & 255;
+    const int u0 = wrap(iu, t.width, ws), u1 = wrap(iu + 1, t.width, ws);
+    const int v0 = wrap(iv, t.height, wt), v1 = wrap(iv + 1, t.height, wt);
+    const Rgba &a = t.texels[size_t(v0) * t.width + u0], &b = t.texels[size_t(v0) * t.width + u1];
+    const Rgba &c2 = t.texels[size_t(v1) * t.width + u0], &d = t.texels[size_t(v1) * t.width + u1];
+    for (int k = 0; k < 4; ++k) {
+        const int top = (&a.r)[k] * (256 - wu) + (&b.r)[k] * wu;
+        const int bot = (&c2.r)[k] * (256 - wu) + (&d.r)[k] * wu;
+        out[k] = (top * (256 - wv) + bot * wv + 32768) >> 16;
+    }
+}
+// A texture coordinate in 1/128 texel (as the indirect unit works), saturated.
+inline int fixed7(float v) {
+    v = v < -8.0e6f ? -8.0e6f : v > 8.0e6f ? 8.0e6f : v;
+    return int(std::floor(v * 128.0f));
+}
+// Wraps an indirect coordinate: off, 256, 128, 64, 32, 16 texels, or 0.
+inline int ind_wrap(int c, int mode) {
+    if (mode == 0) return c;
+    if (mode >= 6) return 0;
+    return c & ((256 >> (mode - 1) << 7) - 1);
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // Pixels: texture lookup, colour combining (TEV), alpha test, depth, blending.
 
-bool Gpu::shade(const DrawState& s, int x, int y, float zf, const float* attr) {
+int Gpu::shade(const DrawState& s, int x, int y, float zf, const float* attr) {
     const size_t at = size_t(y) * kEfbWidth + size_t(x);
     const uint32_t z = zf <= 0 ? 0 : zf >= 16777215.0f ? 0xFFFFFF : uint32_t(zf);
     const bool early = s.ztest && (s.early_z || s.trivial_alpha);
     if (early) {
-        if (!compare(s.zfunc, z, depth_[at])) return false;
+        if (!compare(s.zfunc, z, depth_[at])) return 1;
     }
     // The TEV's inputs as one bank of 4-component rows, so that each stage input is
     // a fixed position (and a stride of 0 to repeat alpha). See Stage.
     int bank[kBankRows][4];
     std::memcpy(bank, s.bank, sizeof(int) * 4 * size_t(s.bank_rows));
-    int ras_all[3][4];
+    int ras_all[4][4];
     for (int c = 0; c < 2; ++c)
         for (int k = 0; k < 4; ++k) ras_all[c][k] = clamp255(int(attr[4 * c + k] + 0.5f));
     for (int k = 0; k < 4; ++k) ras_all[2][k] = 0;
     int* const flat = &bank[0][0];
+    // Indirect lookups: their alpha, blue and green offset later stages' coordinates.
+    int indmap[4][3] = {};
+    int tev_s = 0, tev_t = 0;  // the coordinate of the previous stage, 1/128 texel
+    if (s.any_ind)
+        for (int n = 0; n < s.nind; ++n) {
+            const IndLookup& l = s.ind[n];
+            if (!l.tex) continue;
+            const float* tc = &attr[8 + 3 * l.coord];
+            const float q = tc[2] != 0 ? tc[2] : 1.0f;
+            const int S = fixed7(tc[0] / q * l.ssize) >> l.shift_s, T = fixed7(tc[1] / q * l.tsize) >> l.shift_t;
+            int c[4];
+            sample(*l.tex, S * 2, T * 2, l.wrap_s, l.wrap_t, l.linear, c);
+            indmap[n][0] = c[3], indmap[n][1] = c[2], indmap[n][2] = c[1];
+        }
 
     for (int i = 0; i < s.nstages; ++i) {
         const Stage& g = s.stage[i];
         int* tex = bank[kRowTex];
         tex[0] = tex[1] = tex[2] = tex[3] = 255;
-        if (g.tex) {
+        int bump = 0;
+        if (s.any_ind) {
+            // Regular coordinate of this stage, then the indirect offset (Dolphin's model).
+            const float* tc = &attr[8 + 3 * g.texcoord];
+            const float q = tc[2] != 0 ? tc[2] : 1.0f;
+            const int us = fixed7(tc[0] / q * g.ssize), ut = fixed7(tc[1] / q * g.tsize);
+            if (g.ind_on) {
+                static const int fmt_mask[4] = {255, 31, 15, 7}, bump_mask[4] = {248, 224, 240, 248};
+                const int* im = indmap[g.ind_bt];
+                int ic[3];
+                for (int k = 0; k < 3; ++k) {
+                    ic[k] = im[k] & fmt_mask[g.ind_fmt];
+                    if (g.ind_bias & (1 << k)) ic[k] += g.ind_fmt == 0 ? -128 : 1;
+                }
+                if (g.ind_bs) bump = im[g.ind_bs - 1] & bump_mask[g.ind_fmt];
+                int64_t ts = 0, tt = 0;
+                const int m = g.ind_mid & 3;
+                if (m) {
+                    const int* mx = s.ind_mtx[m - 1];
+                    int shift = s.ind_shift[m - 1];
+                    if ((g.ind_mid & 12) == 0) {
+                        ts = (int64_t(mx[0]) * ic[0] + int64_t(mx[1]) * ic[1] + int64_t(mx[2]) * ic[2]) >> 3;
+                        tt = (int64_t(mx[3]) * ic[0] + int64_t(mx[4]) * ic[1] + int64_t(mx[5]) * ic[2]) >> 3;
+                    } else {
+                        const int k = (g.ind_mid & 12) == 4 ? 0 : 1;
+                        ts = (int64_t(us) * ic[k]) >> 8, tt = (int64_t(ut) * ic[k]) >> 8;
+                    }
+                    if (shift >= 0) ts >>= shift, tt >>= shift;
+                    else ts <<= -shift, tt <<= -shift;
+                }
+                const int ws = ind_wrap(us, g.ind_sw) + int(ts), wt = ind_wrap(ut, g.ind_tw) + int(tt);
+                if (g.ind_addprev) tev_s += ws, tev_t += wt;
+                else tev_s = ws, tev_t = wt;
+                tev_s = int32_t(uint32_t(tev_s) << 8) >> 8, tev_t = int32_t(uint32_t(tev_t) << 8) >> 8;  // 24 bits
+            } else {
+                tev_s = us, tev_t = ut;
+            }
+        }
+        if (g.tex && s.any_ind) {
+            sample(*g.tex, tev_s * 2, tev_t * 2, g.wrap_s, g.wrap_t, g.linear, tex);
+            if (g.tex_swapped) {
+                const int t0 = tex[g.tex_swap[0]], t1 = tex[g.tex_swap[1]], t2 = tex[g.tex_swap[2]], t3 = tex[g.tex_swap[3]];
+                tex[0] = t0, tex[1] = t1, tex[2] = t2, tex[3] = t3;
+            }
+        } else if (g.tex) {
             const Texture& t = *g.tex;
             const float* tc = &attr[8 + 3 * g.texcoord];
             const float q = tc[2] != 0 ? tc[2] : 1.0f;
@@ -1068,7 +1299,11 @@ bool Gpu::shade(const DrawState& s, int x, int y, float zf, const float* attr) {
                 tex[0] = t0, tex[1] = t1, tex[2] = t2, tex[3] = t3;
             }
         }
-        const int* rs = ras_all[g.chan < 0 ? 2 : g.chan];
+        if (g.bump) {
+            const int b = g.bump == 2 ? (bump | bump >> 5) : bump;
+            for (int k = 0; k < 4; ++k) ras_all[3][k] = b;
+        }
+        const int* rs = ras_all[g.bump ? 3 : g.chan < 0 ? 2 : g.chan];
         int* ras = bank[kRowRas];
         for (int k = 0; k < 4; ++k) ras[k] = rs[g.ras_swap[k]];
 
@@ -1148,11 +1383,32 @@ bool Gpu::shade(const DrawState& s, int x, int y, float zf, const float* attr) {
         }
         if (!pass) {
             if (s.ztest && s.early_z && s.zwrite) depth_[at] = z;  // depth was already decided
-            return false;
+            return 2;
         }
     }
-    if (s.ztest && !early && !compare(s.zfunc, z, depth_[at])) return false;
+    if (s.ztest && !early && !compare(s.zfunc, z, depth_[at])) return 1;
     if (s.zwrite) depth_[at] = z;
+
+    // Fog: towards the fog colour by distance.
+    if (s.fog_sel) {
+        float ze;
+        if (!s.fog_ortho) {
+            const int denom = s.fog_bmag - int(z >> s.fog_bshift);
+            ze = denom != 0 ? s.fog_a / float(denom) : 0.0f;
+        } else {
+            ze = s.fog_a * (float(z) / 16777215.0f);
+        }
+        float f = std::min(1.0f, std::max(0.0f, ze - s.fog_c));
+        switch (s.fog_sel) {
+        case 4: f = 1.0f - std::exp2(-8.0f * f); break;
+        case 5: f = 1.0f - std::exp2(-8.0f * f * f); break;
+        case 6: f = std::exp2(-8.0f * (1.0f - f)); break;
+        case 7: f = std::exp2(-8.0f * (1.0f - f) * (1.0f - f)); break;
+        default: break;
+        }
+        const int fi = int(f * 256.0f), inv = 256 - fi;
+        for (int k = 0; k < 3; ++k) src[k] = (src[k] * inv + s.fog_col[k] * fi) >> 8;
+    }
 
     // Blending.
     Rgba& dst = color_[at];
@@ -1203,7 +1459,7 @@ bool Gpu::shade(const DrawState& s, int x, int y, float zf, const float* attr) {
     }
     if (bm & 8) dst.r = uint8_t(out[0]), dst.g = uint8_t(out[1]), dst.b = uint8_t(out[2]);
     if ((bm & 0x10) && s.efb_alpha) dst.a = uint8_t((s.dst_alpha & 0x100) ? (s.dst_alpha & 0xFF) : out[3]);
-    return true;
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,7 +1475,7 @@ void Gpu::bp(uint32_t cmd) {
     value = (bp_[reg] & ~bp_mask_) | (value & bp_mask_);
     bp_mask_ = 0xFFFFFF;
     // Copies, draw-done, tokens and texture invalidation see all drawing so far.
-    if (reg == 0x45 || reg == 0x47 || reg == 0x48 || reg == 0x52 || reg == 0x66) flush();
+    if (reg == 0x45 || reg == 0x47 || reg == 0x48 || reg == 0x52) flush();
     bp_[reg] = value;
     if (reg >= 0xE0 && reg <= 0xE7) {
         const int i = int(reg - 0xE0) / 2;
@@ -1239,8 +1495,8 @@ void Gpu::bp(uint32_t cmd) {
             if (const uint8_t* p = memory(src, bytes)) std::memcpy(&tmem_[dst], p, bytes);
         break;
     }
-    case 0x66:  // the game changed texture memory: decode again
-        textures_.clear();
+    case 0x66:  // the game may have changed texture memory: check textures again
+        ++tex_gen_;
         break;
     default:
         break;
@@ -1273,6 +1529,30 @@ void Gpu::clear_efb(int x0, int y0, int w, int h) {
 void Gpu::efb_copy(uint32_t trigger) {
     const int x0 = int(bits(bp_[0x49], 0, 10)), y0 = int(bits(bp_[0x49], 10, 10));
     const int w = int(bits(bp_[0x4A], 0, 10)) + 1, h = int(bits(bp_[0x4A], 10, 10)) + 1;
+    if (skip_) {
+        // Nothing was drawn this frame: show the last picture again.
+        if (trigger & 0x4000) {
+            const uint32_t dest = (bp_[0x4B] & 0xFFFFFF) << 5;
+            if (uint8_t* p = memory && dest && !last_xfb_.empty() ? memory(dest, uint32_t(last_xfb_.size())) : nullptr)
+                std::memcpy(p, last_xfb_.data(), last_xfb_.size());
+            ++stats_.xfb_copies;
+            skip_ = false;
+            if (on_xfb_copy) on_xfb_copy(dest, last_xfb_info_[0], last_xfb_info_[1], last_xfb_info_[2]);
+        }
+        return;
+    }
+    if (half_) {  // spread each drawn pixel over its 2x2 block
+        for (int y = y0 & ~1; y < std::min(kEfbHeight, y0 + h); y += 2)
+            for (int x = x0 & ~1; x < std::min(kEfbWidth, x0 + w); x += 2) {
+                const size_t at = size_t(y) * kEfbWidth + size_t(x);
+                const Rgba c = color_[at];
+                if (x + 1 < kEfbWidth) color_[at + 1] = c;
+                if (y + 1 < kEfbHeight) {
+                    color_[at + kEfbWidth] = c;
+                    if (x + 1 < kEfbWidth) color_[at + kEfbWidth + 1] = c;
+                }
+            }
+    }
     if (trigger & 0x4000) {  // to an external frame buffer, as YUV 4:2:2
         const uint32_t dest = (bp_[0x4B] & 0xFFFFFF) << 5;
         uint32_t stride = (bp_[0x4D] & 0x3FF) << 5;
@@ -1298,6 +1578,10 @@ void Gpu::efb_copy(uint32_t trigger) {
             }
         }
         ++stats_.xfb_copies;
+        choose_quality();
+        if (p) last_xfb_.assign(p, p + size_t(stride) * size_t(out_h));
+        last_xfb_info_[0] = stride, last_xfb_info_[1] = uint32_t(w), last_xfb_info_[2] = uint32_t(out_h);
+        skip_ = every_other_frame();
         if (on_xfb_copy) on_xfb_copy(dest, stride, uint32_t(w), uint32_t(out_h));
     } else {
         copy_to_texture(trigger, x0, y0, w, h);
@@ -1391,15 +1675,45 @@ void Gpu::copy_to_texture(uint32_t trigger, int x0, int y0, int w, int h) {
                 }
             }
         }
-    textures_.clear();  // a texture may have been drawn into
+    ++tex_gen_;  // a texture may have been drawn into
+}
+
+// After each frame: with automatic quality, go to low quality when filling pixels
+// took more than ~12 ms per frame for a while, and back when high quality would
+// fit again (low quality does about a quarter of the work).
+void Gpu::choose_quality() {
+    const int setting = quality_setting();
+    const double ms = double(fill_us_) / 1000.0;
+    fill_us_ = 0;
+    if (setting) {
+        half_ = setting == 2;
+        return;
+    }
+    fill_avg_ms_ = fill_avg_ms_ * 0.9 + ms * 0.1;
+    if (++frames_since_switch_ < 30) return;
+    // A drawn frame has two refreshes (33 ms) at 30 fps, one (16.7 ms) at 60.
+    const double budget = every_other_frame() ? 24.0 : 12.0;
+    const bool want_low = half_ ? fill_avg_ms_ * 4 > budget * 0.75 : fill_avg_ms_ > budget;
+    if (want_low != half_) {
+        half_ = want_low;
+        frames_since_switch_ = 0;
+        fill_avg_ms_ = half_ ? fill_avg_ms_ / 4 : fill_avg_ms_ * 4;  // expected cost in the new quality
+        std::fprintf(stderr, "[gx] quality: %s\n", half_ ? "low (drawing can't keep up)" : "high");
+    }
 }
 
 std::string Gpu::summary() const {
-    char b[256];
-    std::snprintf(b, sizeof b, "render: %llu triangles (%llu culled), %llu pixels, %llu frame copies, %llu texture copies, %llu textures decoded",
-                  (unsigned long long)stats_.triangles, (unsigned long long)stats_.culled, (unsigned long long)stats_.pixels,
+    char b[512];
+    std::snprintf(b, sizeof b,
+                  "render: %llu draws, %llu triangles (%llu culled, %llu clipped away, %llu off screen), %llu pixels "
+                  "(%llu failed depth, %llu failed alpha), %llu frame copies, %llu texture copies, %llu textures decoded; "
+                  "not drawn yet: %llu draws with indirect textures, %llu with fog, %llu unknown texture formats",
+                  (unsigned long long)stats_.draws, (unsigned long long)stats_.triangles, (unsigned long long)stats_.culled,
+                  (unsigned long long)stats_.clipped, (unsigned long long)stats_.offscreen, (unsigned long long)stats_.pixels,
+                  (unsigned long long)stats_.z_rejected, (unsigned long long)stats_.alpha_rejected,
                   (unsigned long long)stats_.xfb_copies, (unsigned long long)stats_.texture_copies,
-                  (unsigned long long)stats_.textures_decoded);
+                  (unsigned long long)stats_.textures_decoded, (unsigned long long)stats_.indirect_draws,
+                  (unsigned long long)stats_.fog_draws, (unsigned long long)stats_.unknown_textures);
     return b;
 }
 
