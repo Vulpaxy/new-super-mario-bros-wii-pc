@@ -1,6 +1,9 @@
 #include "window.h"
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace video {
@@ -30,9 +33,41 @@ void convert(const uint8_t* xfb, int width, int height, int stride) {
         }
     }
     g_width = width, g_height = height;
+    // NSMBW_DUMP_FRAMES=<folder>: save every 120th frame (2 s) as a picture, for
+    // checking the renderer without watching the window. Pictures stay on this PC.
+    static const char* dump = std::getenv("NSMBW_DUMP_FRAMES");
+    static unsigned count = 0;
+    if (dump && count++ % 120 == 0) {
+        char name[64];
+        std::snprintf(name, sizeof name, "/frame_%05u.bmp", count / 120);
+        save_bmp((std::string(dump) + name).c_str());
+    }
 }
 
 }  // namespace
+
+bool save_bmp(const char* path) {
+    if (g_rgb.empty()) return false;
+    std::FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    const uint32_t row = uint32_t(g_width) * 3 + 3 & ~3u, size = 54 + row * uint32_t(g_height);
+    uint8_t h[54] = {'B', 'M'};
+    auto put32 = [&](int at, uint32_t v) { for (int i = 0; i < 4; ++i) h[at + i] = uint8_t(v >> (8 * i)); };
+    put32(2, size), put32(10, 54), put32(14, 40), put32(18, uint32_t(g_width)), put32(22, uint32_t(g_height));
+    h[26] = 1, h[28] = 24;
+    put32(34, row * uint32_t(g_height));
+    std::fwrite(h, 1, sizeof h, f);
+    std::vector<uint8_t> line(row, 0);
+    for (int y = g_height - 1; y >= 0; --y) {  // bottom-up
+        for (int x = 0; x < g_width; ++x) {
+            uint32_t c = g_rgb[size_t(y) * size_t(g_width) + size_t(x)];
+            line[3 * size_t(x)] = uint8_t(c), line[3 * size_t(x) + 1] = uint8_t(c >> 8), line[3 * size_t(x) + 2] = uint8_t(c >> 16);
+        }
+        std::fwrite(line.data(), 1, line.size(), f);
+    }
+    std::fclose(f);
+    return true;
+}
 
 const uint32_t* last_frame(int& width, int& height) {
     width = g_width, height = g_height;
